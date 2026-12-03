@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ChatContextEntry } from "../components/FloatingChatBar";
-import type { IntegrityAssessmentItem, ProposedHunkItem } from "../components/DiffExtension";
+import {
+  type IntegrityAssessmentItem,
+  type ProposedHunkItem,
+  createFetchTimeout,
+  readHttpErrorDetail,
+  recordBoundedId,
+  resolveCsrfToken,
+} from "../components/DiffExtension";
 
 export interface AgentStatusLine {
   messageId?: string;
@@ -71,36 +78,19 @@ export interface AgentRunController {
   activeRun: ActiveAgentRun | null;
   pendingHunksByChat: Record<string, ProposedHunkItem[]>;
   errorByChat: Record<string, string | null>;
+  activeRunCheckError?: string | null;
   lastFinishedRun?: (AgentRunFinishedInfo & { runId: string }) | null;
   startRun: (input: StartAgentRunInput) => Promise<StartAgentRunResult>;
   stopRun: () => Promise<void>;
   clearChatHunks: (projectId: string, chatId: string) => void;
+  clearProjectHunks?: (projectId: string) => void;
   resolveChatHunk: (projectId: string, chatId: string, hunkId: string) => void;
+  resolveAnyHunk?: (hunkId: string) => void;
 }
 
 /** Build the composite storage key for chat-scoped hunks and errors. */
 export function chatScopeKey(projectId: string, chatId: string): string {
   return `${projectId}:${chatId}`;
-}
-
-function getCsrfToken(explicit?: string): string {
-  if (explicit) return explicit;
-  if (typeof localStorage !== "undefined") {
-    return localStorage.getItem("lemma_csrf_token") || "";
-  }
-  return "";
-}
-
-async function readErrorDetail(res: Response, fallback: string): Promise<string> {
-  try {
-    const data = await res.json();
-    if (data && typeof data.detail === "string" && data.detail) {
-      return data.detail;
-    }
-  } catch {
-    // Non-JSON error body.
-  }
-  return `${fallback} (HTTP ${res.status})`;
 }
 
 interface ParsedSseEvent {
@@ -128,8 +118,8 @@ function parseSseBlock(block: string): ParsedSseEvent | null {
     if (parsed && typeof parsed === "object") {
       return { event: eventType, data: parsed as Record<string, unknown> };
     }
-  } catch {
-    // Ignore malformed JSON event blocks.
+  } catch (err) {
+    console.warn("Malformed SSE JSON event block ignored:", err);
   }
   return null;
 }
@@ -139,6 +129,19 @@ function removeKey<T>(record: Record<string, T>, key: string): Record<string, T>
   const next = { ...record };
   delete next[key];
   return next;
+}
+
+function mergePendingHunks(
+  existing: ProposedHunkItem[] | undefined,
+  incoming: ProposedHunkItem[] | undefined
+): ProposedHunkItem[] | undefined {
+  const prevList = existing ?? [];
+  const nextList = incoming ?? [];
+  if (prevList.length === 0 && nextList.length === 0) return undefined;
+  if (nextList.length === 0) return prevList;
+  const incomingIds = new Set(nextList.map((h) => h.hunk_id));
+  const merged = [...prevList.filter((h) => !incomingIds.has(h.hunk_id)), ...nextList];
+  return merged.length > 0 ? merged : undefined;
 }
 
 /**
@@ -152,6 +155,7 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
     {}
   );
   const [errorByChat, setErrorByChat] = useState<Record<string, string | null>>({});
+  const [activeRunCheckError, setActiveRunCheckError] = useState<string | null>(null);
   const [lastFinishedRun, setLastFinishedRun] = useState<
     (AgentRunFinishedInfo & { runId: string }) | null
   >(null);
@@ -213,15 +217,16 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
       }
 
       if (type === "done") {
-        terminalEmittedRunIdsRef.current.add(runId);
+        recordBoundedId(terminalEmittedRunIdsRef.current, runId);
+        setErrorByChat((prev) => removeKey(prev, key));
         const hunks = Array.isArray(payload.hunks)
           ? (payload.hunks as ProposedHunkItem[])
           : undefined;
-        if (Array.isArray(hunks) && hunks.length > 0) {
-          setPendingHunksByChat((prev) => ({ ...prev, [key]: hunks }));
-        } else {
-          setPendingHunksByChat((prev) => removeKey(prev, key));
-        }
+        setPendingHunksByChat((prev) => {
+          const merged = mergePendingHunks(prev[key], hunks);
+          if (!merged) return removeKey(prev, key);
+          return { ...prev, [key]: merged };
+        });
         setActiveRun((prev) => (prev && prev.runId === runId ? null : prev));
         const finishedInfo: AgentRunFinishedInfo = {
           projectId,
@@ -245,8 +250,8 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
       }
 
       if (type === "stopped") {
-        terminalEmittedRunIdsRef.current.add(runId);
-        setPendingHunksByChat((prev) => removeKey(prev, key));
+        recordBoundedId(terminalEmittedRunIdsRef.current, runId);
+        setErrorByChat((prev) => removeKey(prev, key));
         setActiveRun((prev) => (prev && prev.runId === runId ? null : prev));
         const finishedInfo: AgentRunFinishedInfo = {
           projectId,
@@ -259,12 +264,11 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
       }
 
       if (type === "error") {
-        terminalEmittedRunIdsRef.current.add(runId);
+        recordBoundedId(terminalEmittedRunIdsRef.current, runId);
         const errorMsg =
           (typeof payload.detail === "string" && payload.detail) ||
           (typeof payload.error === "string" && payload.error) ||
           "Agent run failed";
-        setPendingHunksByChat((prev) => removeKey(prev, key));
         setErrorByChat((prev) => ({ ...prev, [key]: errorMsg }));
         setActiveRun((prev) => (prev && prev.runId === runId ? null : prev));
         const finishedInfo: AgentRunFinishedInfo = {
@@ -290,7 +294,7 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
       const failStream = (errMsg: string) => {
         if (!mountedRef.current || controller.signal.aborted) return;
         if (terminalEmittedRunIdsRef.current.has(runId)) return;
-        terminalEmittedRunIdsRef.current.add(runId);
+        recordBoundedId(terminalEmittedRunIdsRef.current, runId);
         const key = chatScopeKey(projectId, chatId);
         setErrorByChat((prev) => ({ ...prev, [key]: errMsg }));
         setActiveRun((prev) => (prev && prev.runId === runId ? null : prev));
@@ -305,11 +309,11 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
       };
 
       try {
-        const res = await fetch(`/api/ai/runs/${runId}/events`, {
+        const res = await fetch(`/api/ai/runs/${encodeURIComponent(runId)}/events`, {
           signal: controller.signal,
         });
         if (!res.ok) {
-          const detail = await readErrorDetail(res, "Agent event stream failed");
+          const detail = await readHttpErrorDetail(res, "Agent event stream failed");
           failStream(detail);
           return;
         }
@@ -367,8 +371,20 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
     }
 
     const mountAbort = new AbortController();
-    fetch("/api/ai/runs/active", { signal: mountAbort.signal })
-      .then((res) => (res.ok ? res.json() : null))
+    const { signal, cleanup } = createFetchTimeout(15000, mountAbort.signal);
+    fetch("/api/ai/runs/active", { signal })
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await readHttpErrorDetail(res, "Failed to check active agent run");
+          console.warn("Failed to fetch active agent run:", res.status, detail);
+          if (mountedRef.current && !mountAbort.signal.aborted) {
+            setActiveRunCheckError(detail);
+          }
+          return null;
+        }
+        if (mountedRef.current) setActiveRunCheckError(null);
+        return res.json();
+      })
       .then((data) => {
         if (!mountedRef.current || !data?.run) return;
         const run = data.run;
@@ -385,11 +401,28 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
         });
         void attachToStream(run.run_id, run.project_id, run.chat_id);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!mountAbort.signal.aborted) {
+          console.warn("Error checking active agent run:", err);
+          if (mountedRef.current) {
+            setActiveRunCheckError(
+              err instanceof Error && err.name === "AbortError"
+                ? "Timed out checking active agent run"
+                : err instanceof Error
+                  ? err.message
+                  : "Failed to check active agent run"
+            );
+          }
+        }
+      })
+      .finally(() => {
+        cleanup();
+      });
 
     return () => {
       mountedRef.current = false;
       mountAbort.abort();
+      cleanup();
       streamAbortRef.current?.abort();
     };
   }, [disabled, attachToStream]);
@@ -403,11 +436,11 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
         return { ok: false, error: "fetch is unavailable" };
       }
 
-      const csrf = getCsrfToken(input.csrfToken ?? optionCsrfToken);
+      const csrf = resolveCsrfToken(input.csrfToken ?? optionCsrfToken);
       const body: Record<string, unknown> = {
         prompt: input.prompt,
         model: input.model,
-        profile_id: input.profileId ?? "__auto__",
+        profile_id: input.profileId ?? "auto",
         active_file: input.activeFile ?? null,
         include_quarantined: Boolean(input.includeQuarantined),
       };
@@ -434,9 +467,10 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
         body.attachments = input.attachments;
       }
 
+      const startTimeout = createFetchTimeout(30000);
       try {
         const res = await fetch(
-          `/api/projects/${input.projectId}/chats/${input.chatId}/runs`,
+          `/api/projects/${encodeURIComponent(input.projectId)}/chats/${encodeURIComponent(input.chatId)}/runs`,
           {
             method: "POST",
             headers: {
@@ -444,19 +478,24 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
               "X-CSRF-Token": csrf,
             },
             body: JSON.stringify(body),
+            ...(startTimeout.signal ? { signal: startTimeout.signal } : {}),
           }
         );
 
         if (!res.ok) {
-          const detail = await readErrorDetail(res, "Failed to start agent run");
+          const detail = await readHttpErrorDetail(res, "Failed to start agent run");
           setErrorByChat((prev) => ({ ...prev, [key]: detail }));
           if (res.status === 409) {
             if (typeof fetch === "function") {
+              const resyncTimeout = createFetchTimeout(15000);
               try {
-                const activeRes = await fetch("/api/ai/runs/active");
+                const activeRes = await fetch("/api/ai/runs/active", {
+                  ...(resyncTimeout.signal ? { signal: resyncTimeout.signal } : {}),
+                });
                 if (activeRes.ok) {
                   const activeData = await activeRes.json();
                   if (mountedRef.current) {
+                    setActiveRunCheckError(null);
                     const run = activeData?.run;
                     if (run && run.run_id && run.status === "running") {
                       setActiveRun((prev) =>
@@ -477,9 +516,35 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
                       setActiveRun(null);
                     }
                   }
+                } else {
+                  const resyncDetail = await readHttpErrorDetail(
+                    activeRes,
+                    "Active run resync failed"
+                  );
+                  console.warn("Active run resync failed with status:", activeRes.status, resyncDetail);
+                  if (mountedRef.current) {
+                    setErrorByChat((prev) => ({
+                      ...prev,
+                      [key]: `${detail} (${resyncDetail})`,
+                    }));
+                  }
                 }
-              } catch {
-                // Keep existing activeRun if re-sync fails.
+              } catch (err) {
+                console.warn("Active run resync after 409 failed:", err);
+                const resyncMsg =
+                  err instanceof Error && err.name === "AbortError"
+                    ? "Active run resync timed out"
+                    : err instanceof Error
+                      ? err.message
+                      : "Active run resync failed";
+                if (mountedRef.current) {
+                  setErrorByChat((prev) => ({
+                    ...prev,
+                    [key]: `${detail} (${resyncMsg})`,
+                  }));
+                }
+              } finally {
+                resyncTimeout.cleanup();
               }
             }
           } else {
@@ -489,13 +554,13 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
         }
 
         const data = await res.json();
+        if (mountedRef.current) setActiveRunCheckError(null);
         const runId = String(data.run_id);
         const projectId = typeof data.project_id === "string" ? data.project_id : input.projectId;
         const chatId = typeof data.chat_id === "string" ? data.chat_id : input.chatId;
         const profileId =
           typeof data.profile_id === "string" ? data.profile_id : input.profileId || "";
 
-        setPendingHunksByChat((prev) => removeKey(prev, key));
         setActiveRun({
           runId,
           projectId,
@@ -510,10 +575,18 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
         void attachToStream(runId, projectId, chatId);
         return { ok: true, runId, status: res.status };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "Failed to start agent run";
+        const msg =
+          err instanceof Error && err.name === "AbortError"
+            ? "Timed out starting agent run"
+            : err instanceof Error
+              ? err.message
+              : "Failed to start agent run";
+        console.warn("startRun failed:", err);
         setErrorByChat((prev) => ({ ...prev, [key]: msg }));
         setActiveRun(null);
         return { ok: false, error: msg };
+      } finally {
+        startTimeout.cleanup();
       }
     },
     [optionCsrfToken, attachToStream]
@@ -524,21 +597,36 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
     if (!current || typeof fetch !== "function") return;
 
     const key = chatScopeKey(current.projectId, current.chatId);
-    setPendingHunksByChat((prev) => removeKey(prev, key));
-
-    const csrf = getCsrfToken(optionCsrfToken);
+    const csrf = resolveCsrfToken(optionCsrfToken);
+    const { signal, cleanup } = createFetchTimeout(15000);
     try {
-      await fetch(`/api/ai/runs/${current.runId}/stop`, {
+      const res = await fetch(`/api/ai/runs/${encodeURIComponent(current.runId)}/stop`, {
         method: "POST",
         headers: {
           "X-CSRF-Token": csrf,
         },
+        ...(signal ? { signal } : {}),
       });
+      if (!res.ok) {
+        const detail = await readHttpErrorDetail(res, "Failed to stop agent run");
+        console.warn("stopRun non-ok status:", res.status, detail);
+        setErrorByChat((prev) => ({ ...prev, [key]: detail }));
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out stopping agent run"
+          : err instanceof Error
+            ? err.message
+            : "Failed to stop agent run";
+      console.warn("stopRun network failure:", err);
+      setErrorByChat((prev) => ({ ...prev, [key]: msg }));
     } finally {
+      cleanup();
       streamAbortRef.current?.abort();
       setActiveRun((prev) => (prev && prev.runId === current.runId ? null : prev));
       if (!terminalEmittedRunIdsRef.current.has(current.runId)) {
-        terminalEmittedRunIdsRef.current.add(current.runId);
+        recordBoundedId(terminalEmittedRunIdsRef.current, current.runId);
         const finishedInfo: AgentRunFinishedInfo = {
           projectId: current.projectId,
           chatId: current.chatId,
@@ -555,6 +643,22 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
     setPendingHunksByChat((prev) => removeKey(prev, key));
   }, []);
 
+  const clearProjectHunks = useCallback((projectId: string) => {
+    const prefix = `${projectId}:`;
+    setPendingHunksByChat((prev) => {
+      let changed = false;
+      const next: Record<string, ProposedHunkItem[]> = {};
+      for (const [scopeKey, list] of Object.entries(prev) as Array<[string, ProposedHunkItem[]]>) {
+        if (scopeKey.startsWith(prefix)) {
+          changed = true;
+        } else {
+          next[scopeKey] = list;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
   const resolveChatHunk = useCallback((projectId: string, chatId: string, hunkId: string) => {
     const key = chatScopeKey(projectId, chatId);
     setPendingHunksByChat((prev) => {
@@ -568,14 +672,34 @@ export function useAgentRun(options: UseAgentRunOptions = {}): AgentRunControlle
     });
   }, []);
 
+  const resolveAnyHunk = useCallback((hunkId: string) => {
+    setPendingHunksByChat((prev) => {
+      let changed = false;
+      const next: Record<string, ProposedHunkItem[]> = {};
+      for (const [scopeKey, list] of Object.entries(prev) as Array<[string, ProposedHunkItem[]]>) {
+        const remaining = list.filter((h) => h.hunk_id !== hunkId);
+        if (remaining.length !== list.length) {
+          changed = true;
+        }
+        if (remaining.length > 0) {
+          next[scopeKey] = remaining;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
   return {
     activeRun,
     pendingHunksByChat,
     errorByChat,
+    activeRunCheckError,
     lastFinishedRun,
     startRun,
     stopRun,
     clearChatHunks,
+    clearProjectHunks,
     resolveChatHunk,
+    resolveAnyHunk,
   };
 }

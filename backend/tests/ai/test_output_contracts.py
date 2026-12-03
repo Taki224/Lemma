@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.ai.chat_service import _SEARCH_REPLACE_RE
+from app.ai.edit_anchoring import _SEARCH_REPLACE_RE
 from app.ai.output_contracts import (
     AGENT_STEP_CONTRACT,
     CHAT_EDIT_CONTRACT,
@@ -64,3 +64,20 @@ def test_agent_step_contract_mentions_search_action() -> None:
     assert '"search"' in AGENT_STEP_CONTRACT
     assert '"query"' in AGENT_STEP_CONTRACT
     assert '"path"' in AGENT_STEP_CONTRACT
+
+
+def test_contracts_align_with_editable_region_preamble_and_empty_search() -> None:
+    from app.ai.edit_anchoring import parse_search_replace_and_clean
+    from app.ai.output_contracts import COMPILE_FIX_CONTRACT
+
+    assert "editable region" in CHAT_EDIT_CONTRACT.lower()
+    assert "\\usepackage" in COMPILE_FIX_CONTRACT
+
+    blocks, cleaned, incomplete = parse_search_replace_and_clean(
+        "<<<<<<< SEARCH\n=======\n\\documentclass{article}\n>>>>>>> REPLACE"
+    )
+    assert len(blocks) == 1
+    assert blocks[0].search_text == ""
+    assert blocks[0].replace_text == "\\documentclass{article}"
+    assert incomplete == 0
+    assert "<<<<<<< SEARCH" in cleaned

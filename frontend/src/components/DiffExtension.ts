@@ -53,12 +53,12 @@ export interface ProposedHunkItem {
   provider?: string;
 }
 
-export const setDiffHunksEffect = StateEffect.define();
-export const removeDiffHunkEffect = StateEffect.define();
+export const setDiffHunksEffect = StateEffect.define<ProposedHunkItem[]>();
+export const removeDiffHunkEffect = StateEffect.define<string>();
 
-export const diffHunksField = StateField.define({
+export const diffHunksField = StateField.define<ProposedHunkItem[]>({
   create() {
-    return [] as ProposedHunkItem[];
+    return [];
   },
   update(hunks: ProposedHunkItem[], tr: Transaction) {
     let next = hunks;
@@ -74,6 +74,102 @@ export const diffHunksField = StateField.define({
   },
 });
 
+export function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n/g, "\n");
+}
+
+export function normalizeFilePath(path: string): string {
+  return path
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg !== "" && seg !== ".")
+    .join("/");
+}
+
+export function encodeProjectFileUrl(projectId: string, filePath: string): string {
+  const normalized = normalizeFilePath(filePath);
+  const encodedPath = normalized
+    ? normalized
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/")
+    : "";
+  return `/api/projects/${encodeURIComponent(projectId)}/files/${encodedPath}`;
+}
+
+export function resolveCsrfToken(explicit?: string | null): string {
+  if (explicit) return explicit;
+  if (typeof localStorage !== "undefined") {
+    return localStorage.getItem("lemma_csrf_token") || "";
+  }
+  return "";
+}
+
+export function createFetchTimeout(
+  timeoutMs = 30000,
+  externalSignal?: AbortSignal
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  if (typeof AbortController === "undefined") {
+    return { signal: externalSignal, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  let onExternalAbort: (() => void) | null = null;
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      onExternalAbort = () => controller.abort();
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          controller.abort();
+        }, timeoutMs)
+      : null;
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer !== null) clearTimeout(timer);
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
+}
+
+export async function readHttpErrorDetail(
+  res: Response,
+  fallback: string
+): Promise<string> {
+  try {
+    const data = await res.json();
+    if (data && typeof data.detail === "string" && data.detail) {
+      return data.detail;
+    }
+  } catch (err) {
+    console.warn("Failed to parse JSON error response body:", err);
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+export function recordBoundedId(
+  set: Set<string>,
+  id: string,
+  limit = 500
+): void {
+  if (set.has(id)) {
+    set.delete(id);
+  }
+  set.add(id);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
 export interface HunkAnchorResolution {
   found: boolean;
   from: number;
@@ -83,65 +179,281 @@ export interface HunkAnchorResolution {
   reanchored: boolean;
 }
 
+function buildNormToRawMapper(rawDoc: string, normDoc: string): (normIdx: number) => number {
+  if (rawDoc === normDoc) {
+    return (idx: number) => idx;
+  }
+  const map = new Array<number>(normDoc.length + 1);
+  let r = 0;
+  let n = 0;
+  while (r < rawDoc.length && n <= normDoc.length) {
+    map[n] = r;
+    if (rawDoc[r] === "\r" && rawDoc[r + 1] === "\n") {
+      r += 2;
+    } else {
+      r += 1;
+    }
+    n += 1;
+  }
+  map[normDoc.length] = rawDoc.length;
+  return (idx: number) => map[Math.max(0, Math.min(normDoc.length, idx))];
+}
+
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") count += 1;
+  }
+  return count;
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+}
+
+function isBoundarySafeSubstring(
+  haystack: string,
+  idx: number,
+  needle: string
+): boolean {
+  if (needle.length === 0) return true;
+  if (isWordChar(needle[0]) && idx > 0 && isWordChar(haystack[idx - 1])) {
+    return false;
+  }
+  const endIdx = idx + needle.length;
+  if (
+    isWordChar(needle[needle.length - 1]) &&
+    endIdx < haystack.length &&
+    isWordChar(haystack[endIdx])
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function findUniqueSubstringInSpan(
+  haystack: string,
+  needle: string,
+  allowUnsafeBoundaryFallback: boolean
+): number {
+  let boundaryHit = -1;
+  let boundaryCount = 0;
+  let firstRawHit = -1;
+  let rawCount = 0;
+  let searchFrom = 0;
+
+  while (searchFrom <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, searchFrom);
+    if (idx === -1) break;
+    if (rawCount === 0) firstRawHit = idx;
+    rawCount += 1;
+    if (isBoundarySafeSubstring(haystack, idx, needle)) {
+      if (boundaryCount === 0) boundaryHit = idx;
+      boundaryCount += 1;
+      if (boundaryCount > 1) return -1;
+    }
+    searchFrom = idx + 1;
+  }
+
+  if (boundaryCount === 1) return boundaryHit;
+  if (boundaryCount === 0 && allowUnsafeBoundaryFallback && rawCount === 1) {
+    return firstRawHit;
+  }
+  return -1;
+}
+
+function findUniqueNearestMatch(
+  normDoc: string,
+  normOrig: string,
+  targetStartLine: number,
+  requireLineBoundary: boolean
+): { index: number; startLine: number } | null {
+  let bestIndex = -1;
+  let bestLine = 1;
+  let minDistance = Infinity;
+  let tieCount = 0;
+  let cursor = 0;
+  let currentLine = 1;
+  let searchStart = 0;
+
+  while (searchStart <= normDoc.length - normOrig.length) {
+    const matchIndex = normDoc.indexOf(normOrig, searchStart);
+    if (matchIndex === -1) break;
+
+    while (cursor < matchIndex) {
+      const nl = normDoc.indexOf("\n", cursor);
+      if (nl === -1 || nl >= matchIndex) break;
+      currentLine += 1;
+      cursor = nl + 1;
+    }
+    cursor = matchIndex;
+
+    const endIdx = matchIndex + normOrig.length;
+    const atLineBoundary =
+      (matchIndex === 0 || normDoc[matchIndex - 1] === "\n") &&
+      (endIdx === normDoc.length ||
+        normDoc[endIdx] === "\n" ||
+        normOrig.endsWith("\n"));
+    const matchesConstraints = requireLineBoundary
+      ? atLineBoundary
+      : isBoundarySafeSubstring(normDoc, matchIndex, normOrig);
+
+    if (matchesConstraints) {
+      const dist = Math.abs(currentLine - targetStartLine);
+      if (dist < minDistance) {
+        minDistance = dist;
+        bestIndex = matchIndex;
+        bestLine = currentLine;
+        tieCount = 1;
+      } else if (dist === minDistance) {
+        tieCount += 1;
+      }
+    }
+    searchStart = matchIndex + 1;
+  }
+
+  if (bestIndex === -1 || tieCount !== 1) return null;
+  return { index: bestIndex, startLine: bestLine };
+}
+
 export function resolveHunkAnchor(
   docText: string,
   hunk: ProposedHunkItem
 ): HunkAnchorResolution {
-  const lines = docText.split("\n");
-  const sIdx = Math.max(0, hunk.start_line - 1);
-  const eIdx = Math.min(lines.length - 1, Math.max(sIdx, hunk.end_line - 1));
+  const normDoc = normalizeLineEndings(docText);
+  const normOrig = normalizeLineEndings(hunk.original_text);
+  const mapOffset = buildNormToRawMapper(docText, normDoc);
+  const lines = normDoc.split("\n");
+  const rawStartLine = Number.isFinite(hunk.start_line)
+    ? Math.floor(hunk.start_line)
+    : 1;
+  const rawEndLine = Number.isFinite(hunk.end_line)
+    ? Math.floor(hunk.end_line)
+    : rawStartLine;
 
-  // Check if original_text still sits at [start_line .. end_line]
-  const sliceAtOriginalLines = lines.slice(sIdx, eIdx + 1).join("\n");
-  if (sliceAtOriginalLines === hunk.original_text) {
+  if (normOrig === "") {
+    if (normDoc === "") {
+      return {
+        found: true,
+        from: 0,
+        to: 0,
+        startLine: 1,
+        endLine: 1,
+        reanchored: false,
+      };
+    }
+    const clampedIdx = Math.max(0, Math.min(lines.length, rawStartLine - 1));
     let from = 0;
-    for (let i = 0; i < sIdx; i++) {
+    if (clampedIdx >= lines.length) {
+      from = normDoc.length;
+      const anchoredLine = lines.length;
+      return {
+        found: true,
+        from: mapOffset(from),
+        to: mapOffset(from),
+        startLine: anchoredLine,
+        endLine: anchoredLine,
+        reanchored: anchoredLine !== rawStartLine,
+      };
+    }
+    for (let i = 0; i < clampedIdx; i++) {
       from += lines[i].length + 1;
     }
-    const to = from + sliceAtOriginalLines.length;
+    const anchoredLine = clampedIdx + 1;
     return {
       found: true,
-      from,
-      to,
-      startLine: sIdx + 1,
-      endLine: eIdx + 1,
-      reanchored: false,
+      from: mapOffset(from),
+      to: mapOffset(from),
+      startLine: anchoredLine,
+      endLine: anchoredLine,
+      reanchored: anchoredLine !== rawStartLine,
     };
   }
 
-  // Re-anchor by searching for hunk.original_text in the current buffer, prioritizing proximity to start_line
-  if (hunk.original_text) {
-    let bestIndex = -1;
-    let minDistance = Infinity;
-    let searchStart = 0;
-
-    while (searchStart < docText.length) {
-      const matchIndex = docText.indexOf(hunk.original_text, searchStart);
-      if (matchIndex === -1) break;
-      const beforeText = docText.slice(0, matchIndex);
-      const matchLine = beforeText.split("\n").length;
-      const dist = Math.abs(matchLine - hunk.start_line);
-      if (dist < minDistance) {
-        minDistance = dist;
-        bestIndex = matchIndex;
-      }
-      searchStart = matchIndex + 1;
+  // 1 & 2. Check [start_line .. end_line] in the current buffer first.
+  if (rawStartLine >= 1 && rawStartLine <= lines.length) {
+    const sIdx = rawStartLine - 1;
+    const eIdx = Math.min(lines.length - 1, Math.max(sIdx, rawEndLine - 1));
+    let lineStartOffset = 0;
+    for (let i = 0; i < sIdx; i++) {
+      lineStartOffset += lines[i].length + 1;
     }
+    const sliceAtOriginalLines = lines.slice(sIdx, eIdx + 1).join("\n");
 
-    if (bestIndex !== -1) {
-      const beforeText = docText.slice(0, bestIndex);
-      const newStartLine = beforeText.split("\n").length;
-      const newEndLine =
-        newStartLine + hunk.original_text.split("\n").length - 1;
+    if (sliceAtOriginalLines === normOrig) {
+      const from = lineStartOffset;
+      const to = from + sliceAtOriginalLines.length;
       return {
         found: true,
-        from: bestIndex,
-        to: bestIndex + hunk.original_text.length,
-        startLine: newStartLine,
-        endLine: newEndLine,
-        reanchored: newStartLine !== hunk.start_line,
+        from: mapOffset(from),
+        to: mapOffset(to),
+        startLine: sIdx + 1,
+        endLine: eIdx + 1,
+        reanchored: false,
       };
     }
+
+    const sliceEndOffset = lineStartOffset + sliceAtOriginalLines.length;
+    if (
+      normOrig.endsWith("\n") &&
+      sliceEndOffset < normDoc.length &&
+      `${sliceAtOriginalLines}\n` === normOrig
+    ) {
+      return {
+        found: true,
+        from: mapOffset(lineStartOffset),
+        to: mapOffset(sliceEndOffset + 1),
+        startLine: sIdx + 1,
+        endLine: eIdx + 1,
+        reanchored: false,
+      };
+    }
+
+    // Partial-line / multi-line selection match: scan boundary-safe occurrences so mid-word hits (e.g. "foo" in "foobar") do not mask a unique hit.
+    const matchedIdx = findUniqueSubstringInSpan(
+      sliceAtOriginalLines,
+      normOrig,
+      hunk.source_surface === "quick_action"
+    );
+    if (matchedIdx !== -1) {
+      const from = lineStartOffset + matchedIdx;
+      const to = from + normOrig.length;
+      const startLine =
+        sIdx + 1 + countNewlines(sliceAtOriginalLines.slice(0, matchedIdx));
+      const trimmedForSpan = normOrig.endsWith("\n")
+        ? normOrig.slice(0, -1)
+        : normOrig;
+      const endLine = startLine + countNewlines(trimmedForSpan);
+      return {
+        found: true,
+        from: mapOffset(from),
+        to: mapOffset(to),
+        startLine,
+        endLine,
+        reanchored: false,
+      };
+    }
+  }
+
+  // 3. Whole-doc re-anchoring: require line boundaries for line-based snippets and reject ambiguous ties.
+  let match = findUniqueNearestMatch(normDoc, normOrig, rawStartLine, true);
+  if (!match && hunk.source_surface === "quick_action") {
+    match = findUniqueNearestMatch(normDoc, normOrig, rawStartLine, false);
+  }
+  if (match) {
+    const trimmedForSpan = normOrig.endsWith("\n")
+      ? normOrig.slice(0, -1)
+      : normOrig;
+    const newStartLine = match.startLine;
+    const newEndLine = newStartLine + countNewlines(trimmedForSpan);
+    return {
+      found: true,
+      from: mapOffset(match.index),
+      to: mapOffset(match.index + normOrig.length),
+      startLine: newStartLine,
+      endLine: newEndLine,
+      reanchored: newStartLine !== rawStartLine,
+    };
   }
 
   return {
@@ -181,18 +493,6 @@ export function applyCitationSelectionAndRemapping(
   );
 }
 
-export interface RenderedDiffWidgetDOM {
-  tagName: string;
-  className: string;
-  hunkId: string;
-  deletedStyle: { backgroundColor: string; color: string };
-  addedStyle: { backgroundColor: string; color: string };
-  badges: string[];
-  citationCheckboxes: Array<{ citeKey: string; checked: boolean }>;
-  acceptBlocked: boolean;
-  textContent: string;
-}
-
 export interface HunkAcceptChoice {
   allowUnknownCitations: boolean;
   rejectedCiteKeys: string[];
@@ -223,6 +523,55 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+interface HunkBadgeSpec {
+  className: string;
+  text: string;
+}
+
+function buildHunkBadges(hunk: ProposedHunkItem): HunkBadgeSpec[] {
+  const badges: HunkBadgeSpec[] = [];
+  if (hunk.unknown_cite_keys && hunk.unknown_cite_keys.length > 0) {
+    badges.push({
+      className: "lemma-badge-danger",
+      text: `Unknown Citation Key(s): ${hunk.unknown_cite_keys.join(", ")}`,
+    });
+  }
+  if (hunk.overlap_warnings && hunk.overlap_warnings.length > 0) {
+    badges.push({
+      className: "lemma-badge-warning",
+      text: `Copy-overlap check: ${hunk.overlap_warnings.length} verbatim overlap warning(s)`,
+    });
+  }
+  if (hunk.injection_warning) {
+    badges.push({
+      className: "lemma-badge-danger",
+      text: "Prompt-Injection Warning: Untrusted source excerpt contained instruction-override pattern",
+    });
+  }
+  const integrity = hunk.integrity;
+  if (integrity && integrity.tier >= 2) {
+    if (integrity.flags?.has_citations || integrity.tier === 3) {
+      badges.push({
+        className: "lemma-badge-warning",
+        text: "Compliance Check (Tier 3): Verify all citations and factual claims against primary sources before compiling.",
+      });
+    }
+    if (integrity.flags?.substantive_prose || integrity.tier === 2) {
+      badges.push({
+        className: "lemma-badge-warning",
+        text: "Disclosure Notice (Tier 2): Substantive content/phrasing change — will auto-log to AI Usage Appendix on accept.",
+      });
+    }
+    if (integrity.flags?.proportionality_nudge) {
+      badges.push({
+        className: "lemma-badge-warning",
+        text: "Proportionality Check: Large generated passage — review critically and ensure human authorship.",
+      });
+    }
+  }
+  return badges;
+}
+
 export class InlineDiffHunkWidget extends WidgetType {
   hunk: ProposedHunkItem;
   overrideUnknownCitations: boolean;
@@ -235,11 +584,16 @@ export class InlineDiffHunkWidget extends WidgetType {
     this.anchored = anchored;
   }
 
-  eq(other: InlineDiffHunkWidget): boolean {
+  eq(other: WidgetType): boolean {
+    if (!(other instanceof InlineDiffHunkWidget)) return false;
     return (
       other.hunk.hunk_id === this.hunk.hunk_id &&
       other.overrideUnknownCitations === this.overrideUnknownCitations &&
       other.anchored === this.anchored &&
+      other.hunk.start_line === this.hunk.start_line &&
+      other.hunk.end_line === this.hunk.end_line &&
+      other.hunk.original_text === this.hunk.original_text &&
+      other.hunk.replacement_text === this.hunk.replacement_text &&
       JSON.stringify(other.hunk.integrity ?? null) === JSON.stringify(this.hunk.integrity ?? null)
     );
   }
@@ -249,40 +603,8 @@ export class InlineDiffHunkWidget extends WidgetType {
   }
 
   toDOM(view?: EditorView): HTMLElement {
-    const badges: string[] = [];
-    if (this.hunk.unknown_cite_keys && this.hunk.unknown_cite_keys.length > 0) {
-      badges.push(
-        `Unknown Citation Key(s): ${this.hunk.unknown_cite_keys.join(", ")}`
-      );
-    }
-    if (this.hunk.overlap_warnings && this.hunk.overlap_warnings.length > 0) {
-      badges.push(
-        `Copy-overlap check: ${this.hunk.overlap_warnings.length} verbatim overlap warning(s)`
-      );
-    }
-    if (this.hunk.injection_warning) {
-      badges.push(
-        "Prompt-Injection Warning: Untrusted source excerpt contained instruction-override pattern"
-      );
-    }
-    const integrity = this.hunk.integrity;
-    if (integrity && integrity.tier >= 2) {
-      if (integrity.flags?.has_citations || integrity.tier === 3) {
-        badges.push(
-          "Compliance Check (Tier 3): Verify all citations and factual claims against primary sources before compiling."
-        );
-      }
-      if (integrity.flags?.substantive_prose || integrity.tier === 2) {
-        badges.push(
-          "Disclosure Notice (Tier 2): Substantive content/phrasing change — will auto-log to AI Usage Appendix on accept."
-        );
-      }
-      if (integrity.flags?.proportionality_nudge) {
-        badges.push(
-          "Proportionality Check: Large generated passage — review critically and ensure human authorship."
-        );
-      }
-    }
+    const badgeSpecs = buildHunkBadges(this.hunk);
+    const badges = badgeSpecs.map((b) => b.text);
 
     const citationCheckboxes =
       this.hunk.cite_keys && this.hunk.cite_keys.length > 1
@@ -306,7 +628,7 @@ export class InlineDiffHunkWidget extends WidgetType {
     ];
 
     if (typeof document !== "undefined" && typeof document.createElement === "function") {
-      return this.buildCard(view, badges, citationCheckboxes, acceptBlocked);
+      return this.buildCard(view, badgeSpecs, citationCheckboxes, acceptBlocked);
     }
 
     // Fallback for node test environments where document might be mock-provided
@@ -326,7 +648,7 @@ export class InlineDiffHunkWidget extends WidgetType {
 
   private buildCard(
     view: EditorView | undefined,
-    badges: string[],
+    badgeSpecs: HunkBadgeSpec[],
     citationCheckboxes: Array<{ citeKey: string; checked: boolean }>,
     acceptBlocked: boolean
   ): HTMLElement {
@@ -373,30 +695,10 @@ export class InlineDiffHunkWidget extends WidgetType {
       );
     }
 
-    if (badges.length > 0) {
+    if (badgeSpecs.length > 0) {
       const badgeRow = el("div", "lemma-cm-diff-badges");
-      if (hunk.unknown_cite_keys.length > 0) {
-        badgeRow.appendChild(
-          el("span", "lemma-badge-danger", `Unknown Citation Key(s): ${hunk.unknown_cite_keys.join(", ")}`)
-        );
-      }
-      if (hunk.overlap_warnings.length > 0) {
-        badgeRow.appendChild(
-          el(
-            "span",
-            "lemma-badge-warning",
-            `Copy-overlap check: ${hunk.overlap_warnings.length} verbatim overlap warning(s)`
-          )
-        );
-      }
-      if (hunk.injection_warning) {
-        badgeRow.appendChild(
-          el(
-            "span",
-            "lemma-badge-danger",
-            "Prompt-Injection Warning: Untrusted source excerpt contained instruction-override pattern"
-          )
-        );
+      for (const spec of badgeSpecs) {
+        badgeRow.appendChild(el("span", spec.className, spec.text));
       }
       card.appendChild(badgeRow);
     }
@@ -483,7 +785,7 @@ export class InlineDiffHunkWidget extends WidgetType {
   }
 }
 
-class DiffReplacementWidget extends WidgetType {
+export class DiffReplacementWidget extends WidgetType {
   hunk: ProposedHunkItem;
 
   constructor(hunk: ProposedHunkItem) {
@@ -491,18 +793,23 @@ class DiffReplacementWidget extends WidgetType {
     this.hunk = hunk;
   }
 
-  eq(other: DiffReplacementWidget): boolean {
-    return other.hunk.hunk_id === this.hunk.hunk_id;
+  eq(other: WidgetType): boolean {
+    if (!(other instanceof DiffReplacementWidget)) return false;
+    return (
+      other.hunk.hunk_id === this.hunk.hunk_id &&
+      other.hunk.replacement_text === this.hunk.replacement_text
+    );
   }
 
   toDOM(): HTMLElement {
     const block = el("div", "lemma-cm-diff-added");
-    if (!this.hunk.replacement_text) {
+    const normRepl = normalizeLineEndings(this.hunk.replacement_text);
+    if (!normRepl) {
       block.classList.add("is-deletion");
       block.textContent = "The highlighted lines will be deleted.";
       return block;
     }
-    for (const line of this.hunk.replacement_text.split("\n")) {
+    for (const line of normRepl.split("\n")) {
       block.appendChild(el("div", "lemma-cm-diff-added-line", line || "\u00a0"));
     }
     return block;
@@ -511,13 +818,15 @@ class DiffReplacementWidget extends WidgetType {
 
 const removedLineDecoration = Decoration.line({ class: "lemma-cm-diff-removed-line" });
 
-function buildDiffDecorations(state: any) {
+export function buildDiffDecorations(state: any) {
   const hunks: ProposedHunkItem[] =
     typeof state?.field === "function" ? state.field(diffHunksField, false) ?? [] : [];
   if (hunks.length === 0) return Decoration.none;
   const doc = state.doc;
   const docText: string = doc.toString();
   const ranges: any[] = [];
+  const seenRemovedLineFroms = new Set<number>();
+
   for (const h of hunks) {
     const anchor = resolveHunkAnchor(docText, h);
     if (!anchor.found) {
@@ -526,14 +835,23 @@ function buildDiffDecorations(state: any) {
       );
       continue;
     }
-    const firstLine = doc.lineAt(anchor.from);
-    const lastLine = doc.lineAt(anchor.to);
+    const safeFrom = Math.max(0, Math.min(doc.length, anchor.from));
+    const safeTo = Math.max(safeFrom, Math.min(doc.length, anchor.to));
+    const firstLine = doc.lineAt(safeFrom);
+    const lastLine =
+      safeTo > safeFrom && docText[safeTo - 1] === "\n"
+        ? doc.lineAt(safeTo - 1)
+        : doc.lineAt(safeTo);
     ranges.push(
       Decoration.widget({ widget: new InlineDiffHunkWidget(h), block: true, side: -1 }).range(firstLine.from)
     );
-    if (anchor.to > anchor.from) {
+    if (safeTo > safeFrom) {
       for (let n = firstLine.number; n <= lastLine.number; n++) {
-        ranges.push(removedLineDecoration.range(doc.line(n).from));
+        const lineFrom = doc.line(n).from;
+        if (!seenRemovedLineFroms.has(lineFrom)) {
+          seenRemovedLineFroms.add(lineFrom);
+          ranges.push(removedLineDecoration.range(lineFrom));
+        }
       }
     }
     ranges.push(
@@ -551,6 +869,9 @@ export interface AcceptHunkOptions {
   rejectedCiteKeys?: string[];
   keyRemapping?: Record<string, string>;
   projectId?: string;
+  csrfToken?: string;
+  timeoutMs?: number;
+  runProgrammaticDispatch?: (apply: () => void) => void;
 }
 
 export interface AcceptHunkResult {
@@ -560,6 +881,8 @@ export interface AcceptHunkResult {
   blockedReason?: string;
   newEtag?: string | null;
   appliedText?: string;
+  conflictCurrentEtag?: string;
+  conflictServerContent?: string;
 }
 
 export async function acceptProposedHunk(
@@ -573,6 +896,9 @@ export async function acceptProposedHunk(
     rejectedCiteKeys = [],
     keyRemapping = {},
     projectId,
+    csrfToken,
+    timeoutMs = 30000,
+    runProgrammaticDispatch,
   } = options;
 
   if (hunk.unknown_cite_keys.length > 0 && !allowUnknownCitations) {
@@ -596,68 +922,134 @@ export async function acceptProposedHunk(
   }
 
   const finalReplacement = applyCitationSelectionAndRemapping(
-    hunk.replacement_text,
+    normalizeLineEndings(hunk.replacement_text),
     rejectedCiteKeys,
     keyRemapping
   );
 
+  let deleteFrom = anchor.from;
+  let deleteTo = anchor.to;
+  if (
+    finalReplacement === "" &&
+    anchor.to > anchor.from &&
+    currentDoc[anchor.to - 1] !== "\n" &&
+    (anchor.from === 0 || currentDoc[anchor.from - 1] === "\n") &&
+    (anchor.to === currentDoc.length || currentDoc[anchor.to] === "\n")
+  ) {
+    if (anchor.to < currentDoc.length && currentDoc[anchor.to] === "\n") {
+      deleteTo += 1;
+    } else if (anchor.from > 0 && currentDoc[anchor.from - 1] === "\n") {
+      deleteFrom -= 1;
+    }
+  }
+
+  const docBeforePut = currentDoc;
   const updatedDoc =
-    currentDoc.slice(0, anchor.from) +
+    currentDoc.slice(0, deleteFrom) +
     finalReplacement +
-    currentDoc.slice(anchor.to);
+    currentDoc.slice(deleteTo);
 
   let newEtag = currentEtag;
 
   if (projectId && typeof fetch === "function") {
-    const csrfToken =
-      typeof localStorage !== "undefined"
-        ? localStorage.getItem("lemma_csrf_token") || ""
-        : "";
-    const res = await fetch(
-      `/api/projects/${projectId}/files/${hunk.file_path}`,
-      {
+    const activeCsrf = resolveCsrfToken(csrfToken);
+    const { signal, cleanup } = createFetchTimeout(timeoutMs);
+    try {
+      const res = await fetch(encodeProjectFileUrl(projectId, hunk.file_path), {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
+          "X-CSRF-Token": activeCsrf,
         },
         body: JSON.stringify({
           content: updatedDoc,
           expected_etag: currentEtag || hunk.base_etag,
         }),
+        ...(signal ? { signal } : {}),
+      });
+      if (res.status === 409) {
+        const conflictData = await res.json().catch((err) => {
+          console.warn("Failed to parse 409 conflict payload:", err);
+          return null;
+        });
+        const conflictCurrentEtag =
+          conflictData && typeof conflictData.current_etag === "string"
+            ? conflictData.current_etag
+            : undefined;
+        const conflictServerContent =
+          conflictData && typeof conflictData.server_content === "string"
+            ? conflictData.server_content
+            : undefined;
+        return {
+          accepted: false,
+          reanchored: anchor.reanchored,
+          conflict: true,
+          blockedReason: "ETag conflict on disk while saving accepted hunk.",
+          ...(conflictCurrentEtag !== undefined ? { conflictCurrentEtag } : {}),
+          ...(conflictServerContent !== undefined ? { conflictServerContent } : {}),
+        };
       }
-    );
-    if (res.status === 409) {
-      return {
-        accepted: false,
-        reanchored: anchor.reanchored,
-        conflict: true,
-        blockedReason: "ETag conflict on disk while saving accepted hunk.",
-      };
-    }
-    if (res.ok) {
-      const data = await res.json();
+      if (!res.ok) {
+        const detail = await readHttpErrorDetail(res, "Failed to save file");
+        return {
+          accepted: false,
+          reanchored: anchor.reanchored,
+          blockedReason: detail,
+        };
+      }
+      const data = await res.json().catch((err) => {
+        console.warn("Failed to parse file save JSON response:", err);
+        return null;
+      });
       if (data && data.etag) {
         newEtag = data.etag;
       }
-    } else {
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out while saving accepted hunk."
+          : err instanceof Error
+            ? err.message
+            : "Network error while saving accepted hunk.";
+      console.warn("acceptProposedHunk PUT failed:", err);
       return {
         accepted: false,
         reanchored: anchor.reanchored,
-        blockedReason: `Failed to save file: HTTP ${res.status}`,
+        blockedReason: msg,
       };
+    } finally {
+      cleanup();
     }
   }
 
+  // Re-check buffer after async PUT so stale offsets never corrupt concurrent edits.
+  if (view.state.doc.toString() !== docBeforePut) {
+    return {
+      accepted: false,
+      reanchored: anchor.reanchored,
+      conflict: true,
+      newEtag,
+      blockedReason:
+        "Document changed in editor while saving edit; reload or review before re-applying.",
+    };
+  }
+
   // Only dispatch buffer mutation and remove hunk after PUT succeeds
-  view.dispatch({
-    changes: {
-      from: anchor.from,
-      to: anchor.to,
-      insert: finalReplacement,
-    },
-    effects: removeDiffHunkEffect.of(hunk.hunk_id),
-  });
+  const applyEdit = () => {
+    view.dispatch({
+      changes: {
+        from: deleteFrom,
+        to: deleteTo,
+        insert: finalReplacement,
+      },
+      effects: removeDiffHunkEffect.of(hunk.hunk_id),
+    });
+  };
+  if (runProgrammaticDispatch) {
+    runProgrammaticDispatch(applyEdit);
+  } else {
+    applyEdit();
+  }
 
   return {
     accepted: true,

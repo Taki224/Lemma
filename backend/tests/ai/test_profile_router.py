@@ -136,3 +136,36 @@ def test_router_messages_includes_recent_history_when_present() -> None:
     assert "old turn 2" in user_msg
     assert ("x" * ROUTER_HISTORY_MESSAGE_CHARS) + "..." in user_msg
     assert user_msg.endswith("Request to classify:\nyou didnt finish?")
+
+
+@pytest.mark.parametrize(
+    ("prompt", "has_selection", "expected"),
+    [
+        ("Can you add a transition sentence in the abstract?", False, "writing"),
+        ("Can you fix the typo in the abstract?", False, "proofreading"),
+        ("Could you please rewrite the introduction?", False, "writing"),
+        ("Would you help improve paragraph 2?", False, "writing"),
+        ("Can you rewrite this section?", True, "writing"),
+        ("Can you please explain what the introduction means?", False, "explain"),
+        ("Can you please explain what this proof means?", False, "explain_math"),
+        ("Could you explain how to fix this error?", False, "explain"),
+        ("What does this theorem say?", False, "explain"),
+        ("Could you please help me rewrite the introduction?", False, "writing"),
+        ("Please can you edit the conclusion?", False, "writing"),
+        ("Can we apply this notation throughout?", False, "writing"),
+        ("Could you cite a source for this paragraph?", False, "writing"),
+        ("Can you make paragraph 2 clearer?", False, "writing"),
+        ("Can you write a summary of this theorem?", False, "explain"),
+        ("Could you write an overview of section 2?", False, "explain"),
+        ("Can you make sense of this notation?", False, "explain"),
+    ],
+)
+def test_question_phrased_edit_requests_route_correctly(
+    prompt: str, has_selection: bool, expected: str
+) -> None:
+    assert route_chat_profile(prompt, has_selection=has_selection) == expected
+
+
+def test_resolve_accepts_dunder_auto_alias() -> None:
+    assert resolve_chat_profile_id("__auto__", "Proofread this paragraph") == "proofreading"
+    assert resolve_chat_profile_id(" __AUTO__ ", "What does this theorem say?") == "explain"

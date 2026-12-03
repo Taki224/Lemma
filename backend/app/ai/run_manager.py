@@ -4,7 +4,8 @@ import asyncio
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -69,6 +70,18 @@ class ChatRunManager:
         self._runs: dict[str, ChatRunState] = {}
         self._max_completed_runs = max_completed_runs
         self._seq = 0
+        self._start_in_flight = False
+
+    @contextmanager
+    def start_slot(self) -> Iterator[None]:
+        """Reserve the single active-run start slot across async pre-flight work."""
+        if self.get_active_run() is not None or self._start_in_flight:
+            raise RunConflictError("Another chat run is already in progress.")
+        self._start_in_flight = True
+        try:
+            yield
+        finally:
+            self._start_in_flight = False
 
     def get_active_run(self) -> ChatRunState | None:
         """Return the currently running chat run, if any."""
@@ -97,9 +110,10 @@ class ChatRunManager:
         references: list[str] | None,
         reference_buffers: dict[str, str] | None,
         attachments: list[str] | None,
+        _from_slot: bool = False,
     ) -> ChatRunState:
         """Start a background agent run, enforcing one global active run at a time."""
-        if self.get_active_run() is not None:
+        if self.get_active_run() is not None or (not _from_slot and self._start_in_flight):
             raise RunConflictError("Another chat run is already in progress.")
 
         run_id = secrets.token_hex(12)

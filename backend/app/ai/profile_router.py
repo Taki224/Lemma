@@ -17,6 +17,14 @@ ChatProfileId = Literal[
 ]
 
 AUTO_PROFILE_ID = "auto"
+_AUTO_PROFILE_ALIASES = frozenset({"", AUTO_PROFILE_ID, "__auto__"})
+
+
+def is_auto_profile(profile_id: str | None) -> bool:
+    """Return True when the caller asked for automatic profile routing."""
+    if profile_id is None:
+        return True
+    return profile_id.strip().lower() in _AUTO_PROFILE_ALIASES
 
 # Task language, not topic words. Bare "grammar" or "literature" would catch a section title.
 _EXPLAIN_MATH: tuple[re.Pattern[str], ...] = tuple(
@@ -107,6 +115,29 @@ _EXPLAIN: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+_EXPLICIT_EDIT_REQUEST: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"(?:^|[,.?!]\s*)(?:"
+        r"(?:please|kindly)[,\s]+(?:(?:can|could|would|will)\s+(?:you|we)\s+)?"
+        r"|(?:can|could|would|will)\s+(?:you|we)\s+"
+        r"|help\s+(?:me|us)\s+(?:to\s+)?"
+        r")(?:(?:please|kindly|just|also|help(?:\s+(?:me|us))?(?:\s+to)?|mind)\s+)*"
+        r"(?:fix(?:ing)?|rewrit(?:e|ing)|edit(?:ing)?|revis(?:e|ing)|updat(?:e|ing)|modif(?:y|ying)|"
+        r"chang(?:e|ing)|add(?:ing)?|insert(?:ing)?|append(?:ing)?|prepend(?:ing)?|"
+        r"remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|replac(?:e|ing)|tighten(?:ing)?|"
+        r"shorten(?:ing)?|condens(?:e|ing)|trim(?:ming)?|polish(?:ing)?|improv(?:e|ing)|"
+        r"draft(?:ing)?|writ(?:e|ing)(?!\s+(?:(?:an?|the|me\s+an?)\s+)?(?:explanation|summary|overview)\b)|"
+        r"rephras(?:e|ing)|paraphras(?:e|ing)|reword(?:ing)?|restructur(?:e|ing)|"
+        r"expand(?:ing)?|merg(?:e|ing)|combin(?:e|ing)|split(?:ting)?|correct(?:ing)?|"
+        r"clean(?:ing)?\s+up|format(?:ting)?|reformat(?:ting)?|convert(?:ing)?|"
+        r"apply(?:ing)?|cit(?:e|ing)|"
+        r"mak(?:e|ing)\s+(?:it|this|that|these|those|the|my|our|paragraph|section|"
+        r"abstract|intro(?:duction)?|proof|equation|table|sentence|text|prose|tone|"
+        r"a\s+(?:table|figure|list|section|paragraph))\b)\b",
+    )
+)
+
 _FIX_LATEX: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE | re.MULTILINE)
     for pattern in (
@@ -156,6 +187,8 @@ def route_chat_profile(prompt: str, *, has_selection: bool = False) -> ChatProfi
             return "tighten"
     if any(pattern.search(text) for pattern in _SYNTHESIS):
         return "synthesis"
+    if any(pattern.search(text) for pattern in _EXPLICIT_EDIT_REQUEST):
+        return "writing"
     if any(pattern.search(text) for pattern in _EXPLAIN):
         return "explain"
     return "writing"
@@ -246,6 +279,7 @@ def resolve_chat_profile_id(
     has_selection: bool = False,
 ) -> str:
     """Use an explicit profile id, or route when the caller asked for auto."""
-    if profile_id is None or profile_id.strip().lower() in {"", AUTO_PROFILE_ID}:
+    if is_auto_profile(profile_id):
         return route_chat_profile(prompt, has_selection=has_selection)
+    assert profile_id is not None
     return profile_id

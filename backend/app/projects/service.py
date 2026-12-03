@@ -164,6 +164,44 @@ def _compute_etag(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def validate_project_rel_path(project_dir: Path, rel_path: str) -> Path:
+    """Validate and resolve a project-relative path, rejecting traversal, symlinks, and excluded dirs."""
+    cleaned = rel_path.strip().lstrip("/")
+    if not cleaned:
+        raise PermissionError("Empty relative file path is not allowed")
+
+    rel_obj = Path(cleaned)
+    if rel_obj.is_absolute():
+        raise PermissionError("Absolute paths are not allowed")
+
+    # Reject any path component targeting excluded/sensitive directories (e.g., .git, .texmf, .build)
+    for part in rel_obj.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise PermissionError(f"Path traversal '..' is not allowed: {rel_path!r}")
+        if part in EXCLUDED_DIRS or part in {".git", ".texmf"}:
+            raise PermissionError(f"Access to internal directory '{part}' is forbidden")
+
+    project_root_resolved = project_dir.resolve()
+    raw_target = project_dir / rel_obj
+
+    # Check every ancestor up to project_dir for symlinks
+    current = raw_target
+    while current != project_dir and current != current.parent:
+        if current.is_symlink():
+            raise PermissionError(f"Symlinks are not allowed inside project tree: {rel_path!r}")
+        current = current.parent
+
+    resolved_target = raw_target.resolve()
+    if not resolved_target.is_relative_to(project_root_resolved):
+        raise PermissionError(f"Resolved path escapes project root: {rel_path!r}")
+    if resolved_target == project_root_resolved:
+        raise PermissionError(f"Project root path is not allowed: {rel_path!r}")
+
+    return resolved_target
+
+
 _UNSET: Any = object()
 
 
@@ -196,38 +234,7 @@ class ProjectService:
         return candidate
 
     def _validate_project_rel_path(self, project_dir: Path, rel_path: str) -> Path:
-        cleaned = rel_path.strip().lstrip("/")
-        if not cleaned:
-            raise PermissionError("Empty relative file path is not allowed")
-
-        rel_obj = Path(cleaned)
-        if rel_obj.is_absolute():
-            raise PermissionError("Absolute paths are not allowed")
-
-        # Reject any path component targeting excluded/sensitive directories (e.g., .git, .texmf, .build)
-        for part in rel_obj.parts:
-            if part in {"", "."}:
-                continue
-            if part == "..":
-                raise PermissionError(f"Path traversal '..' is not allowed: {rel_path!r}")
-            if part in EXCLUDED_DIRS or part in {".git", ".texmf"}:
-                raise PermissionError(f"Access to internal directory '{part}' is forbidden")
-
-        project_root_resolved = project_dir.resolve()
-        raw_target = project_dir / rel_obj
-
-        # Check every ancestor up to project_dir for symlinks
-        current = raw_target
-        while current != project_dir and current != current.parent:
-            if current.is_symlink():
-                raise PermissionError(f"Symlinks are not allowed inside project tree: {rel_path!r}")
-            current = current.parent
-
-        resolved_target = raw_target.resolve()
-        if not resolved_target.is_relative_to(project_root_resolved):
-            raise PermissionError(f"Resolved path escapes project root: {rel_path!r}")
-
-        return resolved_target
+        return validate_project_rel_path(project_dir, rel_path)
 
     def create_project(self, name: str, template: str = "blank") -> ProjectMetadata:
         clean_name = name.strip()

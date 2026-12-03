@@ -852,5 +852,225 @@ async def test_complete_malformed_function_call_preserves_native_finish_reason_o
     assert client.get_daily_spend_usd() == 0.0
 
 
+@pytest.mark.asyncio
+async def test_apply_patch_encodes_vision_images_session_id_and_tool_only_cost(
+    tmp_path: Path,
+) -> None:
+    settings, db, secrets = _make_environment(tmp_path)
+    settings.privacy_consent_accepted = True
+    registry = _make_registry(db, ["anthropic/claude-3.7-sonnet"])
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "apply_patch_call",
+                        "call_id": "call_1",
+                        "operation": {
+                            "type": "update_file",
+                            "path": "main.tex",
+                            "diff": "@@ intro\n-old text in draft\n+new revised text in draft\n",
+                        },
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        res = await client.apply_patch(
+            model="anthropic/claude-3.7-sonnet",
+            messages=[
+                {"role": "system", "content": "Edit carefully."},
+                {"role": "user", "content": "Transcribe this figure."},
+            ],
+            session_id="  chat-sess-99  ",
+            vision_images=[b"\x89PNG\r\n\x1a\nfake"],
+        )
+
+    assert len(captured) == 1
+    payload = captured[0]
+    assert payload["session_id"] == "chat-sess-99"
+    user_parts = payload["input"][0]["content"]
+    assert any(p.get("type") == "input_text" for p in user_parts)
+    assert any(
+        p.get("type") == "input_image" and p.get("image_url", "").startswith("data:image/png;base64,")
+        for p in user_parts
+    )
+    assert len(res.operations) == 1
+    assert res.completion_tokens > 1
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_raises_on_error_even_with_partial_output(tmp_path: Path) -> None:
+    settings, db, secrets = _make_environment(tmp_path)
+    settings.privacy_consent_accepted = True
+    registry = _make_registry(db, ["anthropic/claude-3.7-sonnet"])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "incomplete",
+                "error": {"message": "upstream failure"},
+                "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "partial"}]}
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        with pytest.raises(OpenRouterError, match="upstream failure"):
+            await client.apply_patch(
+                model="anthropic/claude-3.7-sonnet",
+                messages=[{"role": "user", "content": "Edit"}],
+            )
+    assert client.get_daily_spend_usd() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_actual_cost_null_or_invalid_tool_calls_retry_local_retry_and_vision_system_only(
+    tmp_path: Path,
+) -> None:
+    from app.ai.openrouter import _estimate_prompt_tokens, _messages_to_responses_input
+
+    settings, db, secrets = _make_environment(tmp_path)
+    settings.privacy_consent_accepted = True
+    registry = _make_registry(db, ["openai/gpt-4o"])
+    registry.enable(
+        EnabledModel(
+            id="local-llama",
+            name="Local Llama",
+            context_length=32768,
+            prompt_price_per_token=0.0,
+            completion_price_per_token=0.0,
+            supports_vision=True,
+            verified=True,
+            provider="local",
+            base_url="http://localhost:11434/v1",
+        )
+    )
+
+    remote_calls = 0
+
+    def remote_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal remote_calls
+        remote_calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        if remote_calls == 1:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": None}, "finish_reason": "tool_calls"}]},
+            )
+        if remote_calls == 2:
+            assert "No tools or function calls are available" in body["messages"][-1]["content"]
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Recovered from tool_calls"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": None},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Bad cost fallback"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": "not-a-float"},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(remote_handler),
+        base_url="https://openrouter.ai/api/v1",
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        res_null = await client.complete(
+            model="openai/gpt-4o",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+        assert res_null.content == "Recovered from tool_calls"
+        expected_est = client.estimate_cost_usd("openai/gpt-4o", 100, 20)
+        assert res_null.cost_usd == expected_est
+        assert res_null.cost_usd > 0.0
+
+        res_bad = await client.complete(
+            model="openai/gpt-4o",
+            messages=[{"role": "user", "content": "Hello again"}],
+        )
+        assert res_bad.cost_usd == expected_est
+
+    local_calls = 0
+
+    def local_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal local_calls
+        local_calls += 1
+        if local_calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": ""},
+                            "finish_reason": "error",
+                            "native_finish_reason": "MALFORMED_FUNCTION_CALL",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Local recovered"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(local_handler)) as local_http:
+        local_client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=local_http
+        )
+        local_res = await local_client.complete(
+            model="local-llama",
+            messages=[{"role": "user", "content": "Hi local"}],
+        )
+        assert local_res.content == "Local recovered"
+        assert local_calls == 2
+
+    # Vision on system-only messages appends a user message instead of attaching to system,
+    # and _estimate_prompt_tokens counts input_text parts.
+    instructions, items = _messages_to_responses_input(
+        [{"role": "system", "content": "System instructions"}],
+        vision_images=[b"\x89PNG\r\n\x1a\nfake"],
+    )
+    assert instructions == "System instructions"
+    assert len(items) == 1 and items[0]["role"] == "user"
+    assert any(p.get("type") == "input_image" for p in items[0]["content"])
+
+    tokens = _estimate_prompt_tokens(
+        [{"role": "user", "content": [{"type": "input_text", "text": "a" * 400}]}]
+    )
+    assert tokens >= 100
+
+
 
 

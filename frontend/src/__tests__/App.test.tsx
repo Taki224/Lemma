@@ -1924,3 +1924,553 @@ test("test_binary_file_shows_no_preview_placeholder_and_pane_ctrl_f_is_isolated"
   expect(placeholder.textContent).toContain("No preview available for this file");
   expect(screen.queryByTestId("codemirror-container")).toBeNull();
 });
+
+test("test_cross_file_hunks_banner_jumps_to_target_file_and_delete_chat_clears_hunks", async () => {
+  cleanup();
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let chatADeleted = false;
+  let deleteCalls = 0;
+  const baseFetch = makeAgentRunAppFetchMock({
+    onEventsRequest: (controller) => {
+      streamController = controller;
+    },
+  });
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/projects/manuscript-2026/files/sections/intro.tex") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ path: "sections/intro.tex", content: "Old intro line\n", etag: "etag-intro" }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/chats" && chatADeleted) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          chats: [{ chat_id: "chat_b", title: "Chat B", updated_at: "2026-11-14T11:00:00Z" }],
+        }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/chats/chat_a" && init?.method === "DELETE") {
+      chatADeleted = true;
+      deleteCalls += 1;
+      return { ok: true, status: 204, json: async () => ({}) };
+    }
+    return baseFetch(url, init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Manuscript" }));
+
+  await waitFor(() => {
+    expect(streamController).not.toBeNull();
+  });
+
+  // Emit done with a hunk targeting sections/intro.tex while main.tex is open
+  streamController!.enqueue(
+    encoder.encode(
+      `event: done\ndata: ${JSON.stringify({
+        type: "done",
+        project_id: "manuscript-2026",
+        chat_id: "chat_a",
+        reply: "Updated intro",
+        hunks: [
+          {
+            hunk_id: "h-other-file",
+            file_path: "sections/intro.tex",
+            base_etag: "etag-intro",
+            start_line: 1,
+            end_line: 1,
+            original_text: "Old intro line",
+            replacement_text: "New intro line",
+            cite_keys: [],
+            unknown_cite_keys: [],
+            overlap_warnings: [],
+            claim_evidence: [],
+          },
+        ],
+      })}\n\n`
+    )
+  );
+  streamController!.close();
+
+  const banner = await screen.findByTestId("cross-file-hunks-banner");
+  expect(banner.textContent).toContain("sections/intro.tex (1)");
+
+  // Clicking the chip switches activeFile to sections/intro.tex and reveals the diff card
+  fireEvent.click(screen.getByRole("button", { name: "sections/intro.tex (1)" }));
+  const acceptBtn = await screen.findByRole("button", { name: "Accept proposed edit" });
+  expect(acceptBtn).toBeTruthy();
+  expect(screen.queryByTestId("cross-file-hunks-banner")).toBeNull();
+
+  // Deleting chat_a clears its pending hunks and removes the diff card
+  fireEvent.click(screen.getByRole("tab", { name: "Chats" }));
+  fireEvent.click(await screen.findByRole("button", { name: "More actions for Chat A" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+
+  await waitFor(() => {
+    expect(deleteCalls).toBe(1);
+    expect(screen.queryByRole("button", { name: "Accept proposed edit" })).toBeNull();
+  });
+  expect(screen.queryByTestId("cross-file-hunks-banner")).toBeNull();
+});
+
+test("test_saveDirtyBuffers_sends_expected_etag_and_serializes_behind_onAccept", async () => {
+  cleanup();
+  await withEditorEditCapture(async (capture) => {
+    const putBodies: Array<Record<string, unknown>> = [];
+    let acceptPutGate!: () => void;
+    const acceptPutPromise = new Promise<void>((r) => {
+      acceptPutGate = r;
+    });
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const baseFetch = makeAgentRunAppFetchMock({
+      onEventsRequest: (controller) => {
+        streamController = controller;
+      },
+    });
+
+    let putSeq = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/projects/manuscript-2026/files/main.tex" && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        putBodies.push(body);
+        putSeq += 1;
+        if (putSeq === 1) {
+          // Hold the first PUT (from onAccept) until compile starts
+          await acceptPutPromise;
+          return { ok: true, status: 200, json: async () => ({ etag: "etag-after-accept" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ etag: `etag-v${putSeq + 1}` }) };
+      }
+      if (url === "/api/projects/manuscript-2026/files/intro.tex" && method === "PUT") {
+        putBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return { ok: true, status: 200, json: async () => ({ etag: "etag-intro-2" }) };
+      }
+      if (url === "/api/projects/manuscript-2026/compile" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ status: "success", pdf_url: "/api/projects/manuscript-2026/pdf", diagnostics: [] }),
+        };
+      }
+      return baseFetch(url, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Manuscript" }));
+    await waitFor(() => {
+      expect(streamController).not.toBeNull();
+    });
+
+    // Emit a hunk on main.tex
+    streamController!.enqueue(
+      encoder.encode(
+        `event: done\ndata: ${JSON.stringify({
+          type: "done",
+          project_id: "manuscript-2026",
+          chat_id: "chat_a",
+          reply: "Edit main",
+          hunks: [
+            {
+              hunk_id: "h-main-1",
+              file_path: "main.tex",
+              base_etag: "etag-1",
+              start_line: 1,
+              end_line: 1,
+              original_text: "Hello world",
+              replacement_text: "Hello accepted",
+              cite_keys: [],
+              unknown_cite_keys: [],
+              overlap_warnings: [],
+              claim_evidence: [],
+            },
+          ],
+        })}\n\n`
+      )
+    );
+    streamController!.close();
+
+    const acceptBtn = await screen.findByRole("button", { name: "Accept proposed edit" });
+    // Also mark main.tex dirty with stale text before accepting
+    await simulateEditorEdit(capture, "Hello world\nSecond line");
+
+    // Start Accept PUT (held by acceptPutPromise), then immediately click Recompile
+    fireEvent.click(acceptBtn);
+    await waitFor(() => {
+      expect(putBodies.length).toBe(1);
+    });
+    expect(putBodies[0].expected_etag).toBe("etag-1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Recompile" }));
+    // Release Accept PUT: saveDirtyBuffers must NOT fire a second PUT overwriting main.tex
+    acceptPutGate();
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some((c: unknown[]) => c[0] === "/api/projects/manuscript-2026/compile")).toBe(true);
+    });
+    expect(putBodies.length).toBe(1);
+
+    // Dirty edit after accept must send the updated etag-after-accept via expected_etag
+    await simulateEditorEdit(capture, "Hello accepted\nUser follow-up");
+    fireEvent.click(screen.getByRole("button", { name: "Recompile" }));
+    await waitFor(() => {
+      expect(putBodies.length).toBe(2);
+    });
+    expect(putBodies[1].expected_etag).toBe("etag-after-accept");
+  });
+});
+
+test("test_restore_clears_ai_hunks_candidate_decision_refreshes_bib_and_load_error_surfaces_notice", async () => {
+  cleanup();
+  const encoder = new TextEncoder();
+  let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let bibContent = "@article{old2024,\n  title={Old}\n}\n";
+  let bibEtag = "etag-bib-1";
+  let failNextFilesRefresh = false;
+
+  const baseFetch = makeAgentRunAppFetchMock({
+    onEventsRequest: (controller) => {
+      streamController = controller;
+    },
+  });
+
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (url === "/api/projects/manuscript-2026/files") {
+      if (failNextFilesRefresh) {
+        return { ok: false, status: 500, json: async () => ({ detail: "Files error" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          files: [
+            { path: "main.tex", is_dir: false },
+            { path: "references.bib", is_dir: false },
+            { path: "missing.tex", is_dir: false },
+          ],
+        }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/files/references.bib") {
+      return { ok: true, status: 200, json: async () => ({ content: bibContent, etag: bibEtag }) };
+    }
+    if (url === "/api/projects/manuscript-2026/files/missing.tex") {
+      return { ok: false, status: 404, json: async () => ({ detail: "Not found" }) };
+    }
+    if (url === "/api/projects/manuscript-2026/candidates") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              candidate_id: "c1",
+              project_id: "manuscript-2026",
+              cite_key: "new2026",
+              title: "New Paper",
+              authors: ["Author, A."],
+              year: 2026,
+              doi: null,
+              abstract: null,
+              source_api: "arxiv",
+              bibtex: "@article{new2026, title={New Paper}}",
+              grounding_tier: "abstract_only",
+              pdf_path: null,
+              created_at: "2026-11-01T00:00:00Z",
+              expires_at: "2026-12-01T00:00:00Z",
+              status: "staged",
+            },
+          ],
+        }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/candidates/decision" && method === "POST") {
+      bibContent += "@article{new2026,\n  title={New Paper}\n}\n";
+      bibEtag = "etag-bib-2";
+      failNextFilesRefresh = true;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accepted_cite_keys: ["new2026"],
+          rejected_cite_keys: [],
+          key_remapping: {},
+          zotero_pushed_keys: [],
+          bib_etag: bibEtag,
+        }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/history") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          snapshots: [{ commit_sha: "snap1", timestamp: "2026-01-01T00:00:00Z", message: "m", trigger: "manual" }],
+        }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/history/snap1/preview") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ commit_sha: "snap1", changed_files: [], unified_diff: "", lost_bib_keys: [], has_bib_loss_warning: false }),
+      };
+    }
+    if (url === "/api/projects/manuscript-2026/history/snap1/restore" && method === "POST") {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return baseFetch(url, init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  await withViewCapture(async (view) => {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Manuscript" }));
+    await waitFor(() => {
+      expect(streamController).not.toBeNull();
+    });
+
+    // 1. Candidate decision refreshes open references.bib and surfaces /files refresh error notice
+    fireEvent.click(await screen.findByRole("button", { name: "references.bib" }));
+    await waitFor(() => {
+      expect(view()?.state.doc.toString()).toContain("old2024");
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Papers the AI suggests/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Accept citation new2026/i }));
+    await waitFor(() => {
+      expect(view()?.state.doc.toString()).toContain("new2026");
+    });
+    expect(screen.getByTestId("synctex-fallback-toast").textContent).toContain("project file list could not be refreshed");
+
+    failNextFilesRefresh = false;
+
+    // 2. Active file load error surfaces syncNotice instead of failing silently
+    fireEvent.click(screen.getByRole("button", { name: "missing.tex" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("synctex-fallback-toast").textContent).toContain("Could not load missing.tex");
+    });
+
+    // 3. Version History restore clears pending AI hunks
+    fireEvent.click(screen.getByRole("button", { name: "main.tex" }));
+    streamController!.enqueue(
+      encoder.encode(
+        `event: done\ndata: ${JSON.stringify({
+          type: "done",
+          project_id: "manuscript-2026",
+          chat_id: "chat_a",
+          reply: "Edit main",
+          hunks: [
+            {
+              hunk_id: "h-restore-clear",
+              file_path: "main.tex",
+              base_etag: "etag-1",
+              start_line: 1,
+              end_line: 1,
+              original_text: "Hello world",
+              replacement_text: "Stale after restore",
+              cite_keys: [],
+              unknown_cite_keys: [],
+              overlap_warnings: [],
+              claim_evidence: [],
+            },
+          ],
+        })}\n\n`
+      )
+    );
+    streamController!.close();
+    await screen.findByRole("button", { name: "Accept proposed edit" });
+
+    openWorkspaceTools();
+    fireEvent.click(screen.getByRole("button", { name: "Version History" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Saved manually/ }));
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Restore this version" }) as unknown as { props: { disabled?: boolean } };
+      expect(Boolean(btn.props.disabled)).toBe(false);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore this version" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Version history" })).toBeNull();
+    });
+    expect(screen.queryByRole("button", { name: "Accept proposed edit" })).toBeNull();
+  });
+});
+
+test("test_saveDirtyBuffers_sets_fileContentPath_when_initial_get_discarded", async () => {
+  cleanup();
+  await withEditorEditCapture(async (capture) => {
+    let gateNextMainGet = false;
+    let resolveMainGet!: (res: unknown) => void;
+    const putBodies: Array<Record<string, unknown>> = [];
+    const baseFetch = makeAgentRunAppFetchMock({});
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/projects/manuscript-2026/files/main.tex" && method === "GET") {
+        if (gateNextMainGet) {
+          return new Promise((resolve) => {
+            resolveMainGet = resolve;
+          }) as Promise<Response>;
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ content: "Hello world\nSecond line", etag: "etag-1" }),
+        };
+      }
+      if (url === "/api/projects/manuscript-2026/files/main.tex" && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        putBodies.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ etag: `etag-put-${putBodies.length}` }),
+        };
+      }
+      if (url === "/api/projects/manuscript-2026/compile" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: "success",
+            pdf_url: "/api/projects/manuscript-2026/pdf",
+            diagnostics: [],
+          }),
+        };
+      }
+      return baseFetch(url, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Manuscript" }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          (c: unknown[]) => c[0] === "/api/projects/manuscript-2026/files/main.tex"
+        )
+      ).toBe(true);
+    });
+
+    // Make main.tex dirty, switch to intro.tex, then switch back while GET main.tex is held in flight
+    await simulateEditorEdit(capture, "Dirty main edit");
+    fireEvent.click(await screen.findByRole("button", { name: "intro.tex" }));
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(
+          (c: unknown[]) => c[0] === "/api/projects/manuscript-2026/files/intro.tex"
+        )
+      ).toBe(true);
+    });
+
+    gateNextMainGet = true;
+    fireEvent.click(screen.getByRole("button", { name: "main.tex" }));
+    await waitFor(() => {
+      expect(typeof resolveMainGet).toBe("function");
+    });
+
+    // Compile calls saveDirtyBuffers while GET main.tex is still in flight
+    fireEvent.click(screen.getByRole("button", { name: "Recompile" }));
+    await waitFor(() => {
+      expect(putBodies.length).toBe(1);
+    });
+    expect(putBodies[0].content).toBe("Dirty main edit");
+
+    // Resolve stale GET after saveDirtyBuffers bumped fileSaveCounterRef -> GET response is discarded
+    resolveMainGet({
+      ok: true,
+      status: 200,
+      json: async () => ({ content: "Stale disk content", etag: "etag-1" }),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Editor must NOT be stuck on !contentReady: follow-up edit and Save must succeed
+    await simulateEditorEdit(capture, "Dirty main edit\nFollow-up");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(putBodies.length).toBe(2);
+    });
+    expect(putBodies[1].content).toBe("Dirty main edit\nFollow-up");
+    expect(putBodies[1].expected_etag).toBe("etag-put-1");
+  });
+});
+
+test("test_onCreateFile_normalizes_duplicate_paths_and_preserves_files_when_list_refresh_fails", async () => {
+  cleanup();
+  let failFilesRefresh = false;
+  const putUrls: string[] = [];
+  const baseFetch = makeAgentRunAppFetchMock({});
+
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (url === "/api/projects/manuscript-2026/files") {
+      if (failFilesRefresh) {
+        return { ok: false, status: 500, json: async () => ({ detail: "List failed" }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          files: [
+            { path: "main.tex", name: "main.tex", is_dir: false, size_bytes: 10 },
+            { path: "intro.tex", name: "intro.tex", is_dir: false, size_bytes: 10 },
+          ],
+          folders: [],
+        }),
+      };
+    }
+    if (url.startsWith("/api/projects/manuscript-2026/files/") && method === "PUT") {
+      putUrls.push(url);
+      return { ok: true, status: 200, json: async () => ({ etag: "etag-new" }) };
+    }
+    if (url === "/api/projects/manuscript-2026/files/appendix.tex" && method === "GET") {
+      return { ok: true, status: 200, json: async () => ({ content: "", etag: "etag-new" }) };
+    }
+    return baseFetch(url, init);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open Manuscript" }));
+  await screen.findByRole("button", { name: "main.tex" });
+  await screen.findByRole("button", { name: "intro.tex" });
+
+  // Attempt to create ./main.tex -> normalized check rejects it without overwriting main.tex
+  fireEvent.click(screen.getByRole("button", { name: "New file" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "New .tex file" }));
+  const input = screen.getByLabelText("New .tex file name");
+  fireEvent.change(input, { target: { value: "./main.tex" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+
+  await waitFor(() => {
+    expect(screen.getByText("main.tex already exists.")).toBeInTheDocument();
+  });
+  expect(putUrls).toEqual([]);
+
+  // Now create ./appendix.tex while subsequent GET /files fails with 500 -> existing files stay intact
+  failFilesRefresh = true;
+  fireEvent.change(input, { target: { value: "./appendix.tex" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+
+  await waitFor(() => {
+    expect(putUrls).toEqual(["/api/projects/manuscript-2026/files/appendix.tex"]);
+    expect(screen.getByTestId("synctex-fallback-toast").textContent).toContain(
+      "project file list could not be refreshed"
+    );
+  });
+  expect(screen.getByRole("button", { name: "main.tex" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "intro.tex" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "appendix.tex" })).toBeInTheDocument();
+});

@@ -1179,7 +1179,7 @@ _CF_TWO_BLOCKS = (
     "<<<<<<< SEARCH\n"
     "Let $x \\in \\mathbb{R}$ be a real number.\n"
     "=======\n"
-    "Let $x \\in \\mathbb{R}$ be a real number.\n"
+    "Let $x \\in \\mathbb{R}$ be a real value.\n"
     ">>>>>>> REPLACE\n"
 )
 
@@ -1261,7 +1261,7 @@ async def test_compile_fix_in_chapter_file_edits_root_preamble(tmp_path: Path) -
         "<<<<<<< SEARCH\n\\usepackage{graphicx}\n=======\n"
         "\\usepackage{graphicx}\n\\usepackage{amssymb}\n>>>>>>> REPLACE\n\n"
         "<<<<<<< SEARCH\nLet $x \\in \\mathbb{R}$ be a real number.\n=======\n"
-        "Let $x \\in \\mathbb{R}$ be a real number.\n>>>>>>> REPLACE\n"
+        "Let $x \\in \\mathbb{R}$ be a real value.\n>>>>>>> REPLACE\n"
     )
     diag = LatexDiagnostic(
         severity="error",
@@ -1893,7 +1893,9 @@ async def test_run_agent_turn_reads_active_file_slice_from_frozen_buffer(
         )
         assert "UNSAVED_ACTIVE_LINE_1" in turn.reply
         final_user_msg = captured[-1]["messages"][-1]["content"]
-        assert "1: UNSAVED_ACTIVE_LINE_1" in final_user_msg
+        assert "Editable active file excerpt (main.tex" in final_user_msg
+        assert "UNSAVED_ACTIVE_LINE_1" in final_user_msg
+        assert "1: UNSAVED_ACTIVE_LINE_1" not in final_user_msg
         assert "DISK_LINE_1" not in final_user_msg
     finally:
         await http_client.aclose()
@@ -2132,9 +2134,12 @@ async def test_run_agent_turn_unsaved_buffer_overlay_keeps_index_and_hunks_in_sy
         assert "main.tex:260-" in step2_user_msg
         assert "main.tex:240-" not in step2_user_msg
 
-        # Slice read must come from the frozen unsaved buffer.
+        # Slice read must come from the frozen unsaved buffer without line-number prefixes.
         step3_user_msg = captured[2]["messages"][-1]["content"]
-        assert "261: Unsaved results sentence." in step3_user_msg
+        assert "Editable active file excerpt (main.tex" in step3_user_msg
+        assert "Unsaved results sentence." in step3_user_msg
+        assert "261: Unsaved results sentence." not in step3_user_msg
+        assert "Disk results sentence." not in step3_user_msg
 
         # Hunk must anchor at line 261 of the frozen unsaved buffer.
         assert len(turn.hunks) == 1
@@ -3371,7 +3376,7 @@ async def test_apply_patch_empty_fallback_reports_empty_response(
 
 @pytest.mark.asyncio
 async def test_run_agent_turn_recovers_when_step_fails_with_finish_error(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.ai.openrouter import CompletionResult, OpenRouterFinishError
 
@@ -3400,7 +3405,7 @@ async def test_run_agent_turn_recovers_when_step_fails_with_finish_error(
                 finish_reason="stop",
             )
 
-        chat_service.openrouter.complete = fake_complete  # type: ignore[method-assign]
+        monkeypatch.setattr(chat_service.openrouter, "complete", fake_complete)
         events: list[dict] = []
 
         async def on_event(ev: dict) -> None:
@@ -3419,5 +3424,1446 @@ async def test_run_agent_turn_recovers_when_step_fails_with_finish_error(
         assert len(calls) == 2
         statuses = [e["content"] for e in events if e["type"] == "status"]
         assert statuses == ["Reviewing main.tex"]
+    finally:
+        await http_client.aclose()
+
+
+def test_anchoring_helpers_regression_ellipsis_fuzzy_normalized_fence_and_preamble() -> None:
+    from app.ai.edit_anchoring import (
+        _locate_code_fence_anchor,
+        _locate_ellipsis_span,
+        _locate_fuzzy_span,
+        _locate_normalized_span,
+        _nonempty_norm_lines,
+        _norm_lines_with_breaks,
+        _normalize_ws,
+        parse_search_replace_and_clean,
+    )
+
+    # Ellipsis REPLACE containing "..." is rejected; nested environment matching tracks depth and ambiguity.
+    file_text = (
+        "\\begin{theorem}\n"
+        "  \\begin{equation}\n"
+        "    a = b\n"
+        "  \\end{equation}\n"
+        "\\end{theorem}\n"
+        "\\begin{theorem}\n"
+        "  c = d\n"
+        "\\end{theorem}\n"
+    )
+    assert (
+        _locate_search_span(
+            file_text,
+            "\\begin{theorem}\n...\n\\end{theorem}",
+            repl="\\begin{theorem}\n...\n\\end{theorem}",
+        )
+        is None
+    )
+    span = _locate_search_span(
+        file_text,
+        "\\begin{theorem}\n...\n\\end{theorem}",
+        prefer_line=1,
+        repl="\\begin{theorem}\n  e = f\n\\end{theorem}",
+    )
+    assert span is not None and span[0] == 1 and span[1] == 5
+
+    dup_ellipsis = "\\begin{lemma}\nx\n\\end{lemma}\n\n\\begin{lemma}\nx\n\\end{lemma}\n"
+    nonempty_dup = _nonempty_norm_lines(dup_ellipsis.splitlines())
+    assert (
+        _locate_ellipsis_span(
+            nonempty_dup,
+            ["\\begin{lemma}", "...", "\\end{lemma}"],
+            [(1, 7)],
+            prefer_line=None,
+            repl="\\begin{lemma}\ny\n\\end{lemma}",
+        )
+        is None
+    )
+
+    # Fuzzy matching ranks highest-similarity block and rejects ambiguous disjoint ties without prefer_line.
+    fuzzy_file = (
+        "This first theorem explains empirical convergence rates in depth across layers.\n"
+        "Second unique theorem establishes tighter generalization bounds in all settings.\n\n"
+        "Another paragraph mirrors empirical convergence rates in depth across layers here.\n"
+    )
+    ne_fuzzy = _nonempty_norm_lines(fuzzy_file.splitlines())
+    ambig_fuzzy = _locate_fuzzy_span(
+        ne_fuzzy,
+        [_normalize_ws("empirical convergence rates in depth across layers today.")],
+        [(1, 4)],
+        prefer_line=None,
+    )
+    assert ambig_fuzzy is None
+    picked = _locate_fuzzy_span(
+        ne_fuzzy,
+        [_normalize_ws("Second unique theorem establishes tighter generalization bounds in setting.")],
+        [(1, 4)],
+        prefer_line=None,
+    )
+    assert picked == (2, 2)
+
+    # Normalized matcher preserves blank-line paragraph breaks.
+    para_file = "Alpha sentence.\n\nBeta sentence.\n"
+    assert _locate_normalized_span(para_file.splitlines(), ["Alpha sentence.", "Beta sentence."], [(1, 3)], None) is None
+    assert _locate_normalized_span(para_file.splitlines(), ["Alpha sentence.", "", "Beta sentence."], [(1, 3)], None) == (1, 3)
+    assert len(_norm_lines_with_breaks(para_file.splitlines())) == 3
+
+    # Code fence anchor ignores commented % \end{env} and rejects ambiguous duplicate environments.
+    commented = (
+        "\\begin{equation}\n"
+        "% \\end{equation}\n"
+        "x = y + 1\n"
+        "\\end{equation}\n"
+        "\\begin{equation}\n"
+        "x = y + 1\n"
+        "\\end{equation}\n"
+    )
+    assert (
+        _locate_code_fence_anchor(
+            commented,
+            "\\begin{equation}\nx = y + 2\n\\end{equation}",
+            prefer_line=None,
+        )
+        is None
+    )
+    anchored_env = _locate_code_fence_anchor(
+        commented,
+        "\\begin{equation}\nx = y + 2\n\\end{equation}",
+        prefer_line=2,
+    )
+    assert anchored_env is not None and anchored_env[0] == 1 and anchored_env[1] == 4
+
+    # Preamble extraction handles inline \begin{document} and CRLF newlines.
+    inline_doc = "\\documentclass{article}\r\n\\usepackage{amsmath}\\begin{document}Hi\\end{document}\r\n"
+    pre = _extract_preamble(inline_doc)
+    assert pre == "\\documentclass{article}\n\\usepackage{amsmath}"
+
+    # Line-based SEARCH/REPLACE parser isolates unclosed blocks without eating subsequent valid blocks.
+    malformed_and_valid = (
+        "Intro prose.\n"
+        "<<<<<<< SEARCH\n"
+        "unclosed first line\n"
+        "<<<<<<< SEARCH\n"
+        "target line\n"
+        "=======\n"
+        "updated line\n"
+        ">>>>>>> REPLACE\n"
+        "Outro prose preserved."
+    )
+    blocks, cleaned, incomplete = parse_search_replace_and_clean(malformed_and_valid)
+    assert len(blocks) == 1
+    assert blocks[0].search_text == "target line"
+    assert blocks[0].replace_text == "updated line"
+    assert incomplete == 1
+    assert "Outro prose preserved." in cleaned
+
+
+@pytest.mark.asyncio
+async def test_extract_hunks_guards_json_small_files_crlf_duplicates_unified_diff_and_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.openrouter import CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("AnchoringGuards")
+
+        # JSON hunks reject wrong file_path, inverted bounds, and unanchored lines while preserving valid items.
+        bad_json = (
+            '```json\n{"hunks": ['
+            '{"file_path": "other.tex", "start_line": 1, "end_line": 1, "original_text": "alpha", "replacement_text": "beta"},'
+            '{"file_path": "main.tex", "start_line": 2, "end_line": 1, "original_text": "alpha", "replacement_text": "beta"},'
+            '{"file_path": "main.tex", "start_line": 1, "end_line": 1, "original_text": "not present in file", "replacement_text": "beta"},'
+            '{"file_path": "main.tex", "start_line": 1, "end_line": 1, "original_text": "alpha", "replacement_text": "ALPHA"}'
+            "]}\n```"
+        )
+        file_text = "alpha\nomega\n"
+        hunks, skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=bad_json,
+            file_path="main.tex",
+            file_text=file_text,
+            base_etag="e1",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert skipped == 3
+        assert len(hunks) == 1
+        assert hunks[0].replacement_text == "ALPHA"
+
+        # Verify the same JSON hunk behavior end-to-end through send_message.
+        project_service.write_file(meta.project_id, "main.tex", file_text, expected_etag=None)
+        chat = chat_service.create_chat(meta.project_id, title="JSON proposal")
+
+        async def json_complete(**_kwargs):
+            return CompletionResult(
+                content=bad_json,
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="r-json",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", json_complete)
+        monkeypatch.setattr(chat_service.openrouter, "supports_apply_patch", lambda _m: False)
+        turn = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update alpha.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(turn.hunks) == 1
+        assert turn.hunks[0].replacement_text == "ALPHA"
+        assert "3 proposed edit(s)" in turn.reply
+
+        # Unanchored fenced snippets without \documentclass must not replace an entire non-empty file.
+        small_doc = "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n"
+        bare_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text="```latex\nHello revised.\n```",
+            file_path="main.tex",
+            file_text=small_doc,
+            base_etag="e2",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert bare_hunks == []
+
+        # Duplicate selection code fences emit only one hunk for the selected span.
+        sel_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text="```latex\nHi there.\n```\n```latex\nAlt.\n```",
+            file_path="main.tex",
+            file_text=small_doc,
+            base_etag="e2",
+            selection={"start_line": 3, "end_line": 3, "text": "Hello."},
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert len(sel_hunks) == 1
+        assert sel_hunks[0].replacement_text == "Hi there."
+
+        # Selection with text but omitted start_line anchors to the actual matching line.
+        multi_line_doc = "Header line.\nTarget passage.\nFooter line.\n"
+        text_only_sel, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text="```latex\nImproved passage.\n```",
+            file_path="main.tex",
+            file_text=multi_line_doc,
+            base_etag="e3",
+            selection={"text": "Target passage."},
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert len(text_only_sel) == 1
+        assert (text_only_sel[0].start_line, text_only_sel[0].end_line) == (2, 2)
+
+        # Empty active file accepts an empty SEARCH block as initial content insertion.
+        empty_sr = "<<<<<<< SEARCH\n=======\n\\documentclass{article}\n>>>>>>> REPLACE"
+        empty_hunks, empty_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=empty_sr,
+            file_path="empty.tex",
+            file_text="",
+            base_etag="e4",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert empty_skipped == 0
+        assert len(empty_hunks) == 1 and empty_hunks[0].replacement_text == "\\documentclass{article}"
+
+        # Duplicate lines break ties using cursor_line, exclude already-claimed spans, and drop no-ops.
+        crlf_doc = "repeated line\r\nmiddle\r\nrepeated line\r\n"
+        dup_and_noop = (
+            "<<<<<<< SEARCH\nrepeated line\n=======\nrepeated line\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nrepeated line\n=======\nfirst edit\n>>>>>>> REPLACE\n"
+            "<<<<<<< SEARCH\nrepeated line\n=======\nsecond edit\n>>>>>>> REPLACE"
+        )
+        dup_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=dup_and_noop,
+            file_path="main.tex",
+            file_text=crlf_doc,
+            base_etag="e5",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+            cursor_line=3,
+        )
+        assert len(dup_hunks) == 2
+        assert {(h.start_line, h.replacement_text) for h in dup_hunks} == {
+            (3, "first edit"),
+            (1, "second edit"),
+        }
+
+        # Fenced unified diff with headers and pure insertion anchors cleanly using line_hint.
+        diff_resp = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+inserted line\n"
+            "```"
+        )
+        diff_hunks, diff_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=diff_resp,
+            file_path="main.tex",
+            file_text="line one\nline two\n",
+            base_etag="e6",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert diff_skipped == 0
+        assert len(diff_hunks) == 1
+        assert "inserted line" in diff_hunks[0].replacement_text
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_index_mode_and_unsaved_custom_bib_buffers_work_end_to_end(tmp_path: Path) -> None:
+    response = (
+        "<<<<<<< SEARCH\n"
+        "Line 250 original.\n"
+        "=======\n"
+        "Line 250 revised \\cite{unsavedkey2025}.\n"
+        ">>>>>>> REPLACE"
+    )
+    captured: list[dict] = []
+    _settings, _db, project_service, chat_service, http_client = _setup_services(
+        tmp_path, response, captured=captured
+    )
+    try:
+        meta = project_service.create_project("IndexBib")
+        lines = ["\\documentclass{article}", "\\begin{document}"]
+        lines.extend([f"Line {i} original." for i in range(3, 260)])
+        lines.append("\\end{document}")
+        long_tex = "\n".join(lines) + "\n"
+        project_service.write_file(meta.project_id, "main.tex", long_tex, expected_etag=None)
+        project_service.write_file(meta.project_id, "chapters/extra.tex", "\\section{Extra}\nBody.\n", expected_etag=None)
+
+        unsaved_bib = "@article{unsavedkey2025, title={Buffer Bib}, author={Ada}, year={2025}}\n"
+        unsaved_main = long_tex.replace("\\documentclass{article}", "\\documentclass{article}\n\\usepackage{booktabs}")
+
+        chat = chat_service.create_chat(meta.project_id, title="Index edits")
+        res = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update line 250 with \\cite{unsavedkey2025}.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="chapters/extra.tex",
+            cursor_line=250,
+            buffer_text="\\section{Extra}\n" + "\n".join([f"Line {i} original." for i in range(3, 260)]),
+            references=["main.tex"],
+            reference_buffers={"main.tex": unsaved_main, "bib/custom.bib": unsaved_bib},
+        )
+        # Single-turn send_message never gets empty index mode; unsaved custom.bib resolves cite key.
+        assert len(res.hunks) == 1
+        assert res.hunks[0].unknown_cite_keys == []
+        assert "unsavedkey2025" in res.hunks[0].cite_keys
+        user_prompt_sent = captured[-1]["messages"][-1]["content"]
+        assert "\\usepackage{booktabs}" in user_prompt_sent
+        assert "Editable region (chapters/extra.tex" in user_prompt_sent
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_fallback_error_isolation_and_vision_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.openrouter import ApplyPatchOperation, ApplyPatchResult, CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        chat_service.settings.apply_patch_enabled = True
+        meta = project_service.create_project("ApplyPatchCases")
+        text = "line one\nline two\nline three\nline four\n"
+        project_service.write_file(meta.project_id, "main.tex", text, expected_etag=None)
+        chat = chat_service.create_chat(meta.project_id, title="Patch Isolation")
+
+        seen_sessions: list[str | None] = []
+
+        async def fake_apply_patch(**kwargs):
+            seen_sessions.append(kwargs.get("session_id"))
+            return ApplyPatchResult(
+                content="Applied valid change; second op missed.",
+                operations=[
+                    ApplyPatchOperation(
+                        call_id="c1",
+                        op_type="update_file",
+                        path="main.tex",
+                        diff="@@ line one\n-line two\n+LINE TWO\n",
+                    ),
+                    ApplyPatchOperation(
+                        call_id="c2",
+                        op_type="update_file",
+                        path="main.tex",
+                        diff="@@ missing anchor\n-does not exist\n+bad\n",
+                    ),
+                ],
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=20,
+                completion_tokens=10,
+                cost_usd=0.001,
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", fake_apply_patch)
+        res = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update line two.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        # First valid op is preserved even when second op fails, and session_id is forwarded.
+        assert len(res.hunks) == 1
+        assert res.hunks[0].replacement_text == "LINE TWO"
+        assert "discarded" in res.reply
+        assert seen_sessions == [f"{meta.project_id}:{chat.chat_id}"]
+
+        # Incomplete or empty apply_patch falls back cleanly to complete().
+        async def incomplete_apply_patch(**_kwargs):
+            return ApplyPatchResult(
+                content="",
+                operations=[],
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=1,
+                cost_usd=0.0,
+                finish_reason="incomplete",
+            )
+
+        async def fallback_complete(**_kwargs):
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nline four\n=======\nLINE FOUR\n>>>>>>> REPLACE",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=15,
+                completion_tokens=10,
+                cost_usd=0.001,
+                reservation_id="r3",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", incomplete_apply_patch)
+        monkeypatch.setattr(chat_service.openrouter, "complete", fallback_complete)
+        fb_res = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update line four.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(fb_res.hunks) == 1
+        assert fb_res.hunks[0].replacement_text == "LINE FOUR"
+
+        # No-op apply_patch with empty content also falls back cleanly to complete().
+        async def noop_apply_patch(**_kwargs):
+            return ApplyPatchResult(
+                content="",
+                operations=[
+                    ApplyPatchOperation(
+                        call_id="c_noop",
+                        op_type="update_file",
+                        path="main.tex",
+                        diff="@@ line one\n-line four\n+line four\n",
+                    )
+                ],
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.0,
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", noop_apply_patch)
+        noop_fb = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update line four.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(noop_fb.hunks) == 1
+        assert noop_fb.hunks[0].replacement_text == "LINE FOUR"
+
+        # Vision image attachment skips apply_patch and uses complete(vision_images=...).
+        att_dir = chat_service.attachment_dir(meta.project_id, chat.chat_id)
+        att_dir.mkdir(parents=True, exist_ok=True)
+        (att_dir / "fig.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        apply_called = False
+
+        async def fail_if_called(**_kwargs):
+            nonlocal apply_called
+            apply_called = True
+            return await incomplete_apply_patch()
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", fail_if_called)
+        vis_res = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Transcribe figure into line four.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+            attachments=["fig.png"],
+        )
+        assert not apply_called
+        assert len(vis_res.hunks) == 1
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_agent_turn_cross_file_routing_and_index_mode_direct_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.openrouter import CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("CrossFileAgent")
+        long_main = "\n".join(["\\documentclass{article}", "\\begin{document}"] + [f"Line {i}." for i in range(3, 250)] + ["\\end{document}"]) + "\n"
+        project_service.write_file(meta.project_id, "main.tex", long_main, expected_etag=None)
+        project_service.write_file(
+            meta.project_id,
+            "chapters/methods.tex",
+            "\\section{Methods}\nOld method text.\n",
+            expected_etag=None,
+        )
+        chat = chat_service.create_chat(meta.project_id, title="Cross-file")
+
+        step_calls = 0
+
+        async def fake_complete(**_kwargs):
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls == 1:
+                return CompletionResult(
+                    content='{"status":"Reading methods chapter","action":"read","path":"chapters/methods.tex"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="s1",
+                    finish_reason="stop",
+                )
+            if step_calls == 2:
+                return CompletionResult(
+                    content='{"status":"Ready to edit methods","action":"answer"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="s2",
+                    finish_reason="stop",
+                )
+            return CompletionResult(
+                content=(
+                    "<<<<<<< SEARCH chapters/methods.tex\n"
+                    "Old method text.\n"
+                    "=======\n"
+                    "New improved method text.\n"
+                    ">>>>>>> REPLACE"
+                ),
+                model="google/gemini-4-hydrogen",
+                prompt_tokens=15,
+                completion_tokens=15,
+                cost_usd=0.0,
+                reservation_id="s3",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", fake_complete)
+        res = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Fix the method text in chapters/methods.tex.",
+            model="google/gemini-4-hydrogen",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        # Cross-file SEARCH block targets chapters/methods.tex instead of active main.tex.
+        assert len(res.hunks) == 1
+        assert res.hunks[0].file_path == "chapters/methods.tex"
+        assert res.hunks[0].replacement_text == "New improved method text."
+
+        # Index-mode run_agent_turn without ranged reads still permits SEARCH/REPLACE edits on main.tex.
+        step_calls = 0
+
+        async def direct_answer_complete(**_kwargs):
+            nonlocal step_calls
+            step_calls += 1
+            if step_calls == 1:
+                return CompletionResult(
+                    content='{"status":"Editing main directly","action":"answer"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="d1",
+                    finish_reason="stop",
+                )
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nLine 240.\n=======\nLine 240 updated.\n>>>>>>> REPLACE",
+                model="google/gemini-4-hydrogen",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="d2",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", direct_answer_complete)
+        direct_res = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Fix Line 240 in main.tex.",
+            model="google/gemini-4-hydrogen",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(direct_res.hunks) == 1
+        assert direct_res.hunks[0].file_path == "main.tex"
+        assert direct_res.hunks[0].replacement_text == "Line 240 updated."
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_compile_fix_deletion_prefer_line_preamble_scope_and_fence_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.openrouter import CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("CompileFixEdge")
+        root_tex = (
+            "\\documentclass{article}\n"
+            "\\usepackage{amsmath}\n"
+            "\\begin{document}\n"
+            "\\input{chapters/ch1}\n"
+            "\\end{document}\n"
+        )
+        ch1_tex = "duplicate line\nmiddle ok\nduplicate line\n"
+        main_etag = project_service.write_file(meta.project_id, "main.tex", root_tex, expected_etag=None).etag
+        project_service.write_file(meta.project_id, "chapters/ch1.tex", ch1_tex, expected_etag=None)
+
+        # Pure deletion with prefer_line=center_line hits line 3 instead of line 1.
+        async def deletion_complete(**_kw):
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nduplicate line\n=======\n>>>>>>> REPLACE",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.0,
+                reservation_id="cf1",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", deletion_complete)
+        del_hunks = await chat_service.propose_compile_fix(
+            project_id=meta.project_id,
+            diagnostic=LatexDiagnostic(
+                severity="error",
+                file_path="chapters/ch1.tex",
+                line=3,
+                message="Extra line",
+                context_lines="l.3 duplicate line",
+                missing_package=None,
+            ),
+            model="anthropic/claude-3.7-sonnet",
+        )
+        assert len(del_hunks) == 1
+        assert (del_hunks[0].start_line, del_hunks[0].end_line) == (3, 3)
+        assert del_hunks[0].replacement_text == ""
+
+        # Error in chapters/ch1.tex can propose a preamble-scoped fix on root main.tex.
+        async def preamble_sr_complete(**_kw):
+            return CompletionResult(
+                content=(
+                    "<<<<<<< SEARCH main.tex\n"
+                    "\\usepackage{amsmath}\n"
+                    "=======\n"
+                    "\\usepackage{amsmath}\n"
+                    "\\usepackage{booktabs}\n"
+                    ">>>>>>> REPLACE"
+                ),
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="cf-pre",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", preamble_sr_complete)
+        pre_hunks = await chat_service.propose_compile_fix(
+            project_id=meta.project_id,
+            diagnostic=LatexDiagnostic(
+                severity="error",
+                file_path="chapters/ch1.tex",
+                line=2,
+                message="Undefined control sequence \\toprule.",
+                context_lines="l.2 \\toprule",
+                missing_package="booktabs",
+            ),
+            model="anthropic/claude-3.7-sonnet",
+        )
+        assert len(pre_hunks) == 1
+        assert pre_hunks[0].file_path == "main.tex"
+        assert pre_hunks[0].base_etag == main_etag
+        assert "\\usepackage{booktabs}" in pre_hunks[0].replacement_text
+
+        # Bare fenced \usepackage must not overwrite body lines in ch1.tex.
+        async def bad_fence_complete(**_kw):
+            return CompletionResult(
+                content="Try adding:\n```latex\n\\usepackage{badpkg}\n```",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.0,
+                reservation_id="cf2",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", bad_fence_complete)
+        guarded = await chat_service.propose_compile_fix(
+            project_id=meta.project_id,
+            diagnostic=LatexDiagnostic(
+                severity="error",
+                file_path="chapters/ch1.tex",
+                line=2,
+                message="Missing package",
+                context_lines="l.2 middle ok",
+                missing_package="badpkg",
+            ),
+            model="anthropic/claude-3.7-sonnet",
+        )
+        assert guarded == []
+
+        # Bare fenced preamble fix IS allowed when the compile error itself is in main.tex's preamble.
+        async def preamble_fence_complete(**_kw):
+            return CompletionResult(
+                content="```latex\n\\usepackage{amssymb}\n```",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.0,
+                reservation_id="cf3",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", preamble_fence_complete)
+        pre_fence_hunks = await chat_service.propose_compile_fix(
+            project_id=meta.project_id,
+            diagnostic=LatexDiagnostic(
+                severity="error",
+                file_path="main.tex",
+                line=2,
+                message="Package typo",
+                context_lines="l.2 \\usepackage{amsmath}",
+                missing_package=None,
+            ),
+            model="anthropic/claude-3.7-sonnet",
+        )
+        assert len(pre_fence_hunks) == 1
+        assert pre_fence_hunks[0].file_path == "main.tex"
+        assert (pre_fence_hunks[0].start_line, pre_fence_hunks[0].end_line) == (2, 2)
+        assert pre_fence_hunks[0].replacement_text == "\\usepackage{amssymb}"
+    finally:
+        await http_client.aclose()
+
+
+def test_chat_crud_validation_and_atomic_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from typing import cast
+    from app.ai.openrouter import OpenRouterClient
+
+    class _UnusedOpenRouter:
+        pass
+
+    settings = bootstrap_data_dir(tmp_path / "data")
+    db = DatabaseManager(db_path=settings.db_path, backup_dir=settings.backups_dir)
+    db.initialize()
+    prompts = PromptsManager(prompts_path=settings.prompts_yaml_path)
+    project_service = ProjectService(data_dir=settings.data_dir, db=db)
+    chat_service = ChatService(
+        db=db,
+        project_service=project_service,
+        prompts_manager=prompts,
+        openrouter=cast(OpenRouterClient, _UnusedOpenRouter()),
+        settings=settings,
+    )
+
+    # Missing project, missing chat, and empty title validation behavior.
+    with pytest.raises(KeyError):
+        chat_service.create_chat("nonexistent-proj", title="Valid")
+    meta = project_service.create_project("CrudTests")
+    blank_chat = chat_service.create_chat(meta.project_id, title="   ")
+    assert blank_chat.title == "New Chat"
+    chat = chat_service.create_chat(meta.project_id, title="My Chat")
+    with pytest.raises(KeyError):
+        chat_service.update_chat(meta.project_id, "chat_missing", title="New")
+    with pytest.raises(ValueError, match="empty"):
+        chat_service.update_chat(meta.project_id, chat.chat_id, title="   ")
+    with pytest.raises(KeyError):
+        chat_service.delete_chat(meta.project_id, "chat_missing")
+
+    # Attachment directory is preserved if delete_chat fails before COMMIT.
+    att_dir = chat_service.attachment_dir(meta.project_id, chat.chat_id)
+    att_dir.mkdir(parents=True, exist_ok=True)
+    att_file = att_dir / "keep.txt"
+    att_file.write_text("important", encoding="utf-8")
+
+    orig_get_conn = db.get_connection
+
+    class FailingCommitConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, params: tuple = ()):
+            if sql.strip().upper().startswith("COMMIT"):
+                raise sqlite3.OperationalError("simulated commit failure")
+            return self._inner.execute(sql, params)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(db, "get_connection", lambda: FailingCommitConn(orig_get_conn()))
+    with pytest.raises(sqlite3.OperationalError, match="simulated commit failure"):
+        chat_service.delete_chat(meta.project_id, chat.chat_id)
+    monkeypatch.undo()
+    assert att_file.read_text(encoding="utf-8") == "important"
+
+    # Successful delete removes DB row and attachments cleanly.
+    chat_service.delete_chat(meta.project_id, chat.chat_id)
+    assert not att_dir.exists()
+    assert [c.chat_id for c in chat_service.list_chats(meta.project_id)] == [blank_chat.chat_id]
+
+    # persist_turn_messages rolls back both user and assistant messages atomically on failure.
+    c2 = chat_service.create_chat(meta.project_id, title="Atomic Turn")
+
+    class FailingSecondInsertConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+            self._insert_count = 0
+
+        def execute(self, sql: str, params: tuple = ()):
+            if "INSERT INTO chat_messages" in sql:
+                self._insert_count += 1
+                if self._insert_count == 2:
+                    raise sqlite3.OperationalError("simulated second insert failure")
+            return self._inner.execute(sql, params)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    monkeypatch.setattr(db, "get_connection", lambda: FailingSecondInsertConn(orig_get_conn()))
+    with pytest.raises(sqlite3.OperationalError, match="simulated second insert failure"):
+        chat_service.persist_turn_messages(
+            project_id=meta.project_id,
+            chat_id=c2.chat_id,
+            user_content="User msg",
+            assistant_content="Assistant msg",
+            model="m1",
+            profile_id="writing",
+            turn_context=[],
+            hunks=[],
+        )
+    monkeypatch.undo()
+    assert chat_service.list_messages(meta.project_id, c2.chat_id) == []
+
+
+@pytest.mark.asyncio
+async def test_edit_anchoring_fences_fuzzy_tokens_unified_diffs_json_and_eol(
+    tmp_path: Path,
+) -> None:
+    from app.ai.edit_anchoring import (
+        _extract_path_hint,
+        _parse_unified_diff_hunks_with_hints,
+        extract_code_fences,
+    )
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("AnchoringCycle2")
+
+        # 1. Line-start fence scanner keeps ```bibtex closer from pairing with next ```latex opener.
+        mixed_fences = (
+            "Citation:\n```bibtex\n@article{k2025, title={T}}\n```\n"
+            "Fix:\n```latex\n\\begin{equation}\ny = x + 1\n\\end{equation}\n```"
+        )
+        assert len(extract_code_fences(mixed_fences)) == 1
+        eq_doc = "\\begin{equation}\ny = x\n\\end{equation}\n"
+        eq_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=mixed_fences,
+            file_path="main.tex",
+            file_text=eq_doc,
+            base_etag="e1",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert len(eq_hunks) == 1
+        assert "y = x + 1" in eq_hunks[0].replacement_text
+
+        # 2. Fuzzy token prefilter matches 1-line LaTeX spacing edits like $x\in A$ vs $x \in A$.
+        math_doc = "Assume the bounded vector $x\\in A$ satisfies convergence.\n"
+        math_sr = (
+            "<<<<<<< SEARCH\n"
+            "Assume the bounded vector $x \\in A$ satisfies convergence.\n"
+            "=======\n"
+            "Assume every bounded vector $x \\in A$ satisfies convergence.\n"
+            ">>>>>>> REPLACE"
+        )
+        math_hunks, math_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=math_sr,
+            file_path="main.tex",
+            file_text=math_doc,
+            base_etag="e2",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert math_skipped == 0
+        assert len(math_hunks) == 1
+
+        # 3. Unified diff mid-hunk "--- x" / "++ y" lines are not treated as file headers.
+        mid_diff = (
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -1,2 +1,2 @@\n"
+            "--- old comment\n"
+            "+++ new comment\n"
+            " keep\n"
+        )
+        parsed_mid = _parse_unified_diff_hunks_with_hints(mid_diff)
+        assert len(parsed_mid) == 1
+        assert parsed_mid[0].original_text == "-- old comment\nkeep"
+        assert parsed_mid[0].replacement_text == "++ new comment\nkeep"
+
+        # 4. Contextless blank delete & adjacent pure inserts compose on shared anchor.
+        blank_del_diff = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -2,1 +1,0 @@\n"
+            "-\n"
+            "```"
+        )
+        b_hunks, b_skip = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=blank_del_diff,
+            file_path="main.tex",
+            file_text="alpha\n\nbeta\n",
+            base_etag="e3",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert b_skip == 0 and len(b_hunks) == 1
+        assert b_hunks[0].original_text == "alpha\n"
+        assert b_hunks[0].replacement_text == "alpha"
+
+        adj_inserts_diff = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+% top comment\n"
+            "@@ -1,0 +3,1 @@\n"
+            "+after alpha\n"
+            "```"
+        )
+        ins_hunks, ins_skip = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=adj_inserts_diff,
+            file_path="main.tex",
+            file_text="alpha\n",
+            base_etag="e4",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert ins_skip == 0 and len(ins_hunks) == 1
+        assert ins_hunks[0].replacement_text == "% top comment\nalpha\nafter alpha"
+
+        # 5. _extract_path_hint strips brackets and line tags.
+        assert _extract_path_hint("[main.tex]") == "main.tex"
+        assert _extract_path_hint("main.tex:10") == "main.tex"
+        assert _extract_path_hint("[chapters/ch1.tex:10-20]") == "chapters/ch1.tex"
+
+        # 6. JSON per-item validation keeps earlier valid items and allows out-of-range hint with original_text.
+        mixed_json = (
+            '```json\n{"hunks": ['
+            '{"file_path": "main.tex", "start_line": 99, "end_line": 100, "original_text": "alpha", "replacement_text": "ALPHA"},'
+            '{"file_path": "main.tex", "start_line": "bad", "end_line": 1, "original_text": "beta", "replacement_text": "BETA"}'
+            "]}\n```"
+        )
+        j_hunks, j_skip = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=mixed_json,
+            file_path="main.tex",
+            file_text="alpha\nbeta\n",
+            base_etag="e5",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert len(j_hunks) == 1 and j_hunks[0].replacement_text == "ALPHA"
+        assert j_skip == 1
+
+        # 7. Whole-file code fence preserves trailing EOL and skips no-op whole-file fences.
+        whole_doc = "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n"
+        noop_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=f"```latex\n{whole_doc}```",
+            file_path="main.tex",
+            file_text=whole_doc,
+            base_etag="e6",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert noop_hunks == []
+
+        edited_whole = whole_doc.replace("Hi.", "Hello.")
+        whole_hunks, _ = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=f"```latex\n{edited_whole}```",
+            file_path="main.tex",
+            file_text=whole_doc,
+            base_etag="e6",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert len(whole_hunks) == 1
+        assert whole_hunks[0].replacement_text.endswith("\n")
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_agent_search_does_not_unlock_unread_files_and_compile_fix_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.openrouter import CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("SearchGateAndIntegrity")
+        project_service.update_project_settings(meta.project_id, academic_integrity_mode=True)
+        long_main = "\n".join(
+            ["\\documentclass{article}", "\\begin{document}", "\\section{MainSec}"]
+            + [f"Main line {i}." for i in range(4, 250)]
+            + ["\\end{document}"]
+        ) + "\n"
+        project_service.write_file(meta.project_id, "main.tex", long_main, expected_etag=None)
+        project_service.write_file(
+            meta.project_id,
+            "chapters/secret.tex",
+            "\\section{SecretSec}\nSecret target line.\n",
+            expected_etag=None,
+        )
+        project_service.write_file(
+            meta.project_id,
+            "chapters/long_other.tex",
+            "\n".join(["\\section{OtherSec}"] + [f"Other {i}." for i in range(2, 420)]) + "\n",
+            expected_etag=None,
+        )
+        chat = chat_service.create_chat(meta.project_id, title="Search Gate")
+
+        # Search on secret.tex without reading it must NOT unlock secret.tex in extra_targets.
+        calls = 0
+
+        async def search_only_complete(**_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return CompletionResult(
+                    content='{"status":"Searching secret","action":"search","query":"Secret target"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="sg1",
+                    finish_reason="stop",
+                )
+            if calls == 2:
+                return CompletionResult(
+                    content='{"status":"Done","action":"answer"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="sg2",
+                    finish_reason="stop",
+                )
+            return CompletionResult(
+                content=(
+                    "<<<<<<< SEARCH chapters/secret.tex\n"
+                    "Secret target line.\n"
+                    "=======\n"
+                    "Modified secret.\n"
+                    ">>>>>>> REPLACE"
+                ),
+                model="google/gemini-4-hydrogen",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="sg3",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", search_only_complete)
+        blocked_res = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update secret.tex.",
+            model="google/gemini-4-hydrogen",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert blocked_res.hunks == []
+
+        # Outline-only read on long_other.tex must NOT unlock full_read_files; reading chapters/secret.tex
+        # uses secret.tex's section_hint for integrity classification.
+        calls = 0
+
+        async def outline_then_read_complete(**_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return CompletionResult(
+                    content='{"status":"Checking other","action":"read","path":"chapters/long_other.tex","focus":"missingwordxyz"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="or1",
+                    finish_reason="stop",
+                )
+            if calls == 2:
+                return CompletionResult(
+                    content='{"status":"Reading secret","action":"read","path":"chapters/secret.tex"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="or2",
+                    finish_reason="stop",
+                )
+            if calls == 3:
+                return CompletionResult(
+                    content='{"status":"Answering","action":"answer"}',
+                    model="google/gemini-4-hydrogen",
+                    prompt_tokens=10,
+                    completion_tokens=10,
+                    cost_usd=0.0,
+                    reservation_id="or3",
+                    finish_reason="stop",
+                )
+            return CompletionResult(
+                content=(
+                    "<<<<<<< SEARCH chapters/long_other.tex\n"
+                    "Other 350.\n"
+                    "=======\n"
+                    "Other 350 edited.\n"
+                    ">>>>>>> REPLACE\n"
+                    "<<<<<<< SEARCH chapters/secret.tex\n"
+                    "Secret target line.\n"
+                    "=======\n"
+                    "Secret updated line.\n"
+                    ">>>>>>> REPLACE"
+                ),
+                model="google/gemini-4-hydrogen",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="or4",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", outline_then_read_complete)
+        read_res = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update files.",
+            model="google/gemini-4-hydrogen",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(read_res.hunks) == 1
+        assert read_res.hunks[0].file_path == "chapters/secret.tex"
+        assert read_res.hunks[0].integrity is not None
+        assert read_res.hunks[0].integrity["section_hint"] == "SecretSec"
+
+        # Atomic symlink protection on save_attachment.
+        att_dir = chat_service.attachment_dir(meta.project_id, chat.chat_id)
+        att_dir.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / "outside.txt"
+        outside.write_text("do not overwrite", encoding="utf-8")
+        sym = att_dir / "link.md"
+        sym.symlink_to(outside)
+        with pytest.raises(PermissionError, match="Invalid attachment destination"):
+            chat_service.save_attachment(meta.project_id, chat.chat_id, "link.md", b"evil")
+        assert outside.read_text(encoding="utf-8") == "do not overwrite"
+
+        # propose_compile_fix skips no-op SEARCH hunks and does not apply buffer_text to fallback root_tex.
+        async def noop_cf_complete(**_kwargs):
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nMain line 4.\n=======\nMain line 4.\n>>>>>>> REPLACE",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="cfn",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", noop_cf_complete)
+        noop_cf = await chat_service.propose_compile_fix(
+            project_id=meta.project_id,
+            diagnostic=LatexDiagnostic(
+                severity="error",
+                file_path="chapters/missing_file.tex",
+                line=4,
+                message="Err",
+                context_lines="MISSING_BUFFER_TEXT",
+            ),
+            model="anthropic/claude-3.7-sonnet",
+            buffer_text="MISSING_BUFFER_TEXT\n",
+        )
+        assert noop_cf == []
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cycle3_unified_diff_windows_overlapping_inserts_cleaned_fallbacks_and_incomplete_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ai.chat_service import _EditTarget
+    from app.ai.edit_anchoring import (
+        UnifiedDiffHunk,
+        has_any_edit_format,
+        resolve_unified_diff_pairs,
+    )
+    from app.ai.openrouter import ApplyPatchResult, CompletionResult
+
+    _settings, _db, project_service, chat_service, http_client = _setup_services(tmp_path, "ok")
+    try:
+        meta = project_service.create_project("Cycle3Fixes")
+        dup_doc = "dup line\noutside\nmid\nother\ndup line\nin window\ntail\n"
+        project_service.write_file(meta.project_id, "main.tex", dup_doc, expected_etag=None)
+        chat = chat_service.create_chat(meta.project_id, title="Cycle 3")
+
+        # 1. Out-of-window pure inserts must not match duplicate in-window lines.
+        out_insert = [
+            UnifiedDiffHunk(original_text="", replacement_text="sneaky", line_hint=1, orig_line_count=0, repl_line_count=1)
+        ]
+        pairs_win, skipped_win = resolve_unified_diff_pairs(
+            dup_doc, out_insert, expected_file_path="main.tex", search_windows=[(5, 7)]
+        )
+        assert pairs_win == [] and skipped_win == 1
+
+        out_diff_resp = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+sneaky\n"
+            "```"
+        )
+        hunks_out, skipped_out = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=out_diff_resp,
+            file_path="main.tex",
+            file_text=dup_doc,
+            base_etag="e1",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+            search_windows=[(5, 7)],
+        )
+        assert hunks_out == [] and skipped_out == 1
+
+        # Also enforced for extra_targets with search_windows.
+        extra = {
+            "chapters/sub.tex": _EditTarget(
+                path="chapters/sub.tex",
+                text=dup_doc,
+                base_etag="e_sub",
+                search_windows=[(5, 7)],
+            )
+        }
+        sub_out_diff = (
+            "```diff\n"
+            "--- a/chapters/sub.tex\n"
+            "+++ b/chapters/sub.tex\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+sneaky sub\n"
+            "```"
+        )
+        sub_hunks, sub_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=sub_out_diff,
+            file_path="main.tex",
+            file_text=dup_doc,
+            base_etag="e1",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+            extra_targets=extra,
+        )
+        assert sub_hunks == [] and sub_skipped == 1
+
+        # 2. Overlapping blank-padded pure inserts compose cleanly without exclude_spans collision.
+        blank_padded = "alpha\n\n\nbeta\n"
+        overlap_diff = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+ins1\n"
+            "@@ -2,0 +3,1 @@\n"
+            "+ins2\n"
+            "@@ -3,0 +4,1 @@\n"
+            "+ins3\n"
+            "```"
+        )
+        ov_hunks, ov_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=overlap_diff,
+            file_path="main.tex",
+            file_text=blank_padded,
+            base_etag="e2",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert ov_skipped == 0 and len(ov_hunks) == 1
+        assert ov_hunks[0].original_text == "alpha\n\n"
+        assert ov_hunks[0].replacement_text == "alpha\nins1\n\nins2\n\nins3"
+
+        # Overlapping leading-blank before + after insert also merges cleanly.
+        lead_blank = "\nalpha\n"
+        lead_diff = (
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+top\n"
+            "@@ -2,0 +3,1 @@\n"
+            "+bottom\n"
+            "```"
+        )
+        lead_hunks, lead_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=lead_diff,
+            file_path="main.tex",
+            file_text=lead_blank,
+            base_etag="e2b",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert lead_skipped == 0 and len(lead_hunks) == 1
+        assert lead_hunks[0].replacement_text == "top\n\nalpha\nbottom"
+
+        # 3. Fallback extractors run on cleaned_content, ignoring fences inside truncated SEARCH/REPLACE blocks.
+        truncated_with_fences = (
+            "<<<<<<< SEARCH\n"
+            "alpha\n"
+            "=======\n"
+            "```latex\n"
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "Truncated fence.\n"
+            "\\end{document}\n"
+            "```\n"
+            "```json\n"
+            '{"hunks": [{"original_text": "alpha", "replacement_text": "GAMMA"}]}\n'
+            "```\n"
+            "```diff\n"
+            "--- a/main.tex\n"
+            "+++ b/main.tex\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-alpha\n"
+            "+DELTA\n"
+            "```\n"
+        )
+        assert has_any_edit_format(truncated_with_fences) is False
+        trunc_hunks, trunc_skipped = chat_service._extract_hunks_from_response(
+            project_id=meta.project_id,
+            response_text=truncated_with_fences,
+            file_path="main.tex",
+            file_text="\\documentclass{article}\n\\begin{document}\nalpha\n\\end{document}\n",
+            base_etag="e3",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+        )
+        assert trunc_hunks == [] and trunc_skipped == 0
+
+        # 4. Incomplete apply_patch with edit-like text that yields zero hunks falls back to complete().
+        chat_service.settings.apply_patch_enabled = True
+        project_service.write_file(meta.project_id, "main.tex", "alpha\nomega\n", expected_etag=None)
+
+        async def incomplete_with_unanchored_fence(**_kwargs):
+            return ApplyPatchResult(
+                content="```latex\n\\begin{equation}\nx = 1\n\\end{equation}\n```",
+                operations=[],
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=5,
+                cost_usd=0.0,
+                finish_reason="incomplete",
+            )
+
+        async def fallback_sr_complete(**_kwargs):
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nomega\n=======\nOMEGA\n>>>>>>> REPLACE",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=10,
+                cost_usd=0.0,
+                reservation_id="c3fb",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", incomplete_with_unanchored_fence)
+        monkeypatch.setattr(chat_service.openrouter, "complete", fallback_sr_complete)
+        fb_turn = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update omega.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(fb_turn.hunks) == 1
+        assert fb_turn.hunks[0].replacement_text == "OMEGA"
     finally:
         await http_client.aclose()

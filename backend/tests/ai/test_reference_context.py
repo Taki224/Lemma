@@ -467,3 +467,233 @@ def test_svg_attached_as_text_and_binary_eps_marked_binary(tmp_path: Path) -> No
     assert any('<circle r="5"/>' in p for p in ctx.parts)
     assert details["legacy.eps"] == "binary file, not sent"
     assert ctx.images == ()
+
+
+def test_active_file_agent_read_omits_line_prefixes_and_marks_editable(tmp_path: Path) -> None:
+    service, pid = _service(tmp_path)
+    tex = "line alpha\nline beta\nline gamma\n"
+    ref = "ref one\nref two\n"
+
+    active_read = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="main.tex",
+        buffers={"main.tex": tex, "other.tex": ref},
+        start_line=1,
+        end_line=2,
+        active_path="main.tex",
+        markers=MARKERS,
+    )
+    assert active_read.ok
+    assert "Editable active file excerpt" in active_read.quoted_block
+    assert "do not propose edits" not in active_read.quoted_block
+    assert "line alpha\nline beta" in active_read.quoted_block
+    assert "1: line alpha" not in active_read.quoted_block
+
+    other_read = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="other.tex",
+        buffers={"main.tex": tex, "other.tex": ref},
+        start_line=1,
+        end_line=2,
+        active_path="main.tex",
+        markers=MARKERS,
+    )
+    assert other_read.ok
+    assert "Read-only reference file (other.tex" in other_read.quoted_block
+    assert "1: ref one" in other_read.quoted_block
+
+
+def test_build_reference_context_logs_unexpected_error_and_marks_unreadable(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    service, pid = _service(tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise OSError("disk failure")
+
+    monkeypatch.setattr(service, "read_file", boom)
+    with caplog.at_level("WARNING"):
+        ctx = _build(service, pid, ["broken.tex"])
+    assert any(s.path == "broken.tex" and "could not be read" in s.detail for s in ctx.summaries)
+    assert "Failed to read reference broken.tex" in caplog.text
+
+
+def test_agent_read_exact_spans_full_file_active_bib_workspace_and_trimmed_end(tmp_path: Path) -> None:
+    service, pid = _service(tmp_path)
+
+    # Discontiguous matched sections return exact spans without merging unread middle lines,
+    # and outline-only returns full_file=False and empty spans.
+    tex_lines = (
+        ["\\section{Alpha}", "alpha target term"]
+        + [f"alpha pad {i}" for i in range(250)]
+        + ["\\section{Beta}", "unrelated middle"]
+        + [f"beta pad {i}" for i in range(250)]
+        + ["\\section{Gamma}", "gamma target term"]
+    )
+    service.write_file(pid, "chapters/long.tex", "\n".join(tex_lines))
+
+    discontig = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="/workspace/chapters/long.tex",
+        buffers={},
+        focus="target term",
+        active_path="main.tex",
+        markers=MARKERS,
+    )
+    assert discontig.ok
+    assert discontig.full_file is False
+    assert len(discontig.spans) == 2
+    assert discontig.spans[0][1] < 260
+    assert discontig.spans[1][0] > 400
+
+    outline_only = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="chapters/long.tex",
+        buffers={},
+        focus="nonexistentwordxyz",
+        active_path="main.tex",
+        markers=MARKERS,
+    )
+    assert outline_only.ok
+    assert outline_only.full_file is False
+    assert outline_only.spans == ()
+    assert outline_only.start_line is None and outline_only.end_line is None
+
+    # Active .bib >200 lines returns raw verbatim lines instead of key:title summary.
+    bib_entries = [
+        f"@article{{k{i},\n  title={{Title {i}}},\n  year={{2024}}\n}}"
+        for i in range(60)
+    ]
+    service.write_file(pid, "refs.bib", "\n".join(bib_entries) + "\n")
+    bib_read = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="/workspace/refs.bib",
+        buffers={"/workspace/refs.bib": "\n".join(bib_entries) + "\n"},
+        focus="k12",
+        active_path="refs.bib",
+        markers=MARKERS,
+    )
+    assert bib_read.ok
+    assert bib_read.full_file is True
+    assert "@article{k12," in bib_read.quoted_block
+    assert "Other entries (key: title):" not in bib_read.quoted_block
+
+    # Budget trimming trims on line boundaries and updates end_line/spans.
+    trim_lines = [f"Line number {i:02d} text" for i in range(1, 20)]
+    service.write_file(pid, "trim.tex", "\n".join(trim_lines))
+    trimmed = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="trim.tex",
+        buffers={},
+        start_line=1,
+        end_line=15,
+        active_path="trim.tex",
+        markers=MARKERS,
+        budget=60,
+    )
+    assert trimmed.ok
+    assert trimmed.full_file is False
+    assert trimmed.start_line == 1
+    assert trimmed.end_line is not None and trimmed.end_line < 15
+    assert trimmed.spans == ((1, trimmed.end_line),)
+
+    # Unnormalized buffer keys with /workspace/ are resolved in build_reference_context too.
+    ref_ctx = _build(
+        service,
+        pid,
+        ["/workspace/notes.tex"],
+        buffers={"/workspace/notes.tex": "WORKSPACE_BUF\n"},
+    )
+    assert "WORKSPACE_BUF" in ref_ctx.parts[0]
+
+
+def test_find_matching_bib_span_captures_line_one_header_and_trim_body_spans(tmp_path: Path) -> None:
+    from app.ai.reference_context import _find_matching_bib_span, _trim_body_to_budget
+
+    bib_lines = [
+        "@article{firstkey2025,",
+        "  title={Unique Line Two Bibliography Entry},",
+        "  author={Ada Lovelace},",
+        "  year={2025}",
+        "}",
+        "@article{secondkey2025,",
+        "  title={Another Entry},",
+        "  year={2025}",
+        "}",
+    ]
+    assert _find_matching_bib_span(bib_lines, "Unique Line Two Bibliography Entry") == (1, 5)
+
+    # Also verifies the 40-line lookback reaches index 0 (line 1) from best_line == 40.
+    padded_bib = ["@article{longentry2025,"] + [f"  note={{pad {i}}}," for i in range(38)] + [
+        "  title={Target Fortieth Line Match},",
+        "}",
+    ]
+    assert _find_matching_bib_span(padded_bib, "Target Fortieth Line Match") == (1, 41)
+
+    # Large active .bib read via read_agent_excerpt includes the opening @article on line 1.
+    service, pid = _service(tmp_path)
+    filler_entries = [
+        f"@article{{pad{i},\n  title={{Filler {i}}},\n  year={{2024}}\n}}"
+        for i in range(120)
+    ]
+    large_bib = "\n".join(bib_lines[:5] + filler_entries) + "\n"
+    service.write_file(pid, "large.bib", large_bib)
+    bib_excerpt = read_agent_excerpt(
+        project_service=service,
+        project_id=pid,
+        path="large.bib",
+        buffers={},
+        focus="Unique Line Two Bibliography Entry",
+        active_path="large.bib",
+        markers=MARKERS,
+    )
+    assert bib_excerpt.ok
+    assert (bib_excerpt.start_line, bib_excerpt.end_line) == (1, 5)
+    assert "@article{firstkey2025," in bib_excerpt.quoted_block
+
+    # _trim_body_to_budget preserves trailing blank line in kept body via split("\n").
+    blank_body = "line 1\n\nline 3"
+    _, _, blank_spans, _ = _trim_body_to_budget(
+        blank_body,
+        "lines 1-3 of 3",
+        ((1, 3),),
+        True,
+        budget=7,
+    )
+    assert blank_spans == ((1, 2),)
+
+    # _trim_body_to_budget does not count prepended outline/header lines toward section end_line.
+    outlined = (
+        "Outline (line: heading):\n"
+        "1: \\section{Alpha}\n"
+        "10: \\section{Beta}\n\n"
+        "Sections that match the request:\n"
+        "10: beta one\n"
+        "11: beta two\n"
+        "12: beta three"
+    )
+    cut_after_ten = outlined.index("11: beta two") - 1
+    _, _, sec_spans, _ = _trim_body_to_budget(
+        outlined,
+        "outline + lines 10-12",
+        ((10, 12),),
+        False,
+        budget=cut_after_ten,
+    )
+    assert sec_spans == ((10, 10),)
+
+    # Budget cut inside the outline header yields empty spans.
+    _, _, hdr_only_spans, _ = _trim_body_to_budget(
+        outlined,
+        "outline + lines 10-12",
+        ((10, 12),),
+        False,
+        budget=30,
+    )
+    assert hdr_only_spans == ()

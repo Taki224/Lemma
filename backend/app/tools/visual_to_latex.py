@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from app.ai.chat_service import ProposedHunk
-from app.ai.openrouter import OpenRouterClient
+from app.ai.openrouter import OpenRouterClient, OpenRouterError
 from app.grounding.citation_verifier import BibEntry, verify_citations
 from app.integrity.classifier import classify_hunk
 from app.integrity.prompts import build_integrity_overlay
+from app.tools.quick_actions import _strip_markdown_fences, _validate_completion_output
 
 TargetFormat = Literal["equation", "booktabs", "tikz"]
 
@@ -156,14 +157,6 @@ def lint_generated_latex_snippet(
     )
 
 
-def _strip_markdown_fences(content: str) -> str:
-    cleaned = content.strip()
-    match = re.search(r"```(?:latex|tex)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
-    if match:
-        return match.group(1).strip()
-    return cleaned
-
-
 async def convert_image_to_latex(
     image_bytes: bytes,
     target_format: TargetFormat,
@@ -173,9 +166,13 @@ async def convert_image_to_latex(
     staged_keys: set[str],
     file_path: str = "main.tex",
     base_etag: str = "",
+    start_line: int = 1,
+    end_line: int = 1,
     academic_integrity_mode: bool = False,
 ) -> VisualLatexResult:
     """Prompts vision model to convert pasted screenshots into clean LaTeX and passes through linting."""
+    if not image_bytes:
+        raise ValueError("image_bytes must not be empty.")
     format_prompts = {
         "equation": "You are an expert LaTeX assistant. Convert this equation image into clean LaTeX math code. Output ONLY the LaTeX code, wrapped in an equation environment or align environment. Do not include markdown commentary.",
         "booktabs": "You are an expert LaTeX assistant. Convert this table image into clean LaTeX table code using booktabs (toprule, midrule, bottomrule) and centering. Output ONLY the LaTeX table code. Do not include markdown commentary.",
@@ -199,7 +196,12 @@ async def convert_image_to_latex(
         max_tokens=4096,
     )
 
-    extracted_latex = _strip_markdown_fences(res.content)
+    raw_content = _validate_completion_output(
+        res, truncated_noun="LaTeX conversion", empty_noun="LaTeX conversion"
+    )
+    extracted_latex = _strip_markdown_fences(raw_content)
+    if not extracted_latex.strip():
+        raise OpenRouterError("Model returned an empty LaTeX conversion.")
 
     result = lint_generated_latex_snippet(
         latex_code=extracted_latex,
@@ -208,6 +210,8 @@ async def convert_image_to_latex(
         target_format=target_format,
         file_path=file_path,
         base_etag=base_etag,
+        start_line=start_line,
+        end_line=end_line,
         academic_integrity_mode=academic_integrity_mode,
     )
     return result

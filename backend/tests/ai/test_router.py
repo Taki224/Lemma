@@ -82,22 +82,31 @@ def test_compile_autofix_endpoint_returns_proposed_hunk(tmp_path: Path) -> None:
 
         # Inject a mocked OpenRouterClient onto app.state so no real network call is made
         def mock_handler(request: httpx.Request) -> httpx.Response:
+            body_text = request.content.decode("utf-8", errors="ignore")
+            content = (
+                "Here is the fix:\n"
+                "```latex\n"
+                "\\section{Introduction}\n"
+                "Fixed line with \\textbf{valid command} \\cite{vaswani2017attention}.\n"
+                "```"
+            )
+            if "Polish introduction." in body_text:
+                # Unanchored small-file fenced blocks cannot overwrite non-empty files;
+                # chat edits must use SEARCH/REPLACE unless anchored to a selection or environment.
+                content = (
+                    "Here is the fix:\n"
+                    "<<<<<<< SEARCH\n"
+                    "\\section{Introduction}\n"
+                    "Write your manuscript here.\n"
+                    "=======\n"
+                    "\\section{Introduction}\n"
+                    "Fixed line with \\textbf{valid command} \\cite{vaswani2017attention}.\n"
+                    ">>>>>>> REPLACE"
+                )
             return httpx.Response(
                 200,
                 json={
-                    "choices": [
-                        {
-                            "message": {
-                                "content": (
-                                    "Here is the fix:\n"
-                                    "```latex\n"
-                                    "\\section{Introduction}\n"
-                                    "Fixed line with \\textbf{valid command} \\cite{vaswani2017attention}.\n"
-                                    "```"
-                                )
-                            }
-                        }
-                    ],
+                    "choices": [{"message": {"content": content}}],
                     "usage": {"prompt_tokens": 90, "completion_tokens": 45},
                 },
             )
@@ -1209,3 +1218,236 @@ def test_pin_rename_and_delete_chat(tmp_path: Path) -> None:
             ).status_code
             == 404
         )
+
+
+def test_router_strips_model_and_compile_autofix_uses_buffer_text(tmp_path: Path) -> None:
+    settings = bootstrap_data_dir(tmp_path / "data").model_copy(
+        update={
+            "workspace_password": "ai-router-pass",
+            "privacy_consent_accepted": True,
+        }
+    )
+    app = create_app(settings=settings)
+
+    with TestClient(app) as client:
+        headers = _login_and_get_csrf(client)
+        sent_models: list[str] = []
+
+        def mock_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            sent_models.append(body.get("model", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "<<<<<<< SEARCH\n"
+                                    "unsaved \\badcmd{x}\n"
+                                    "=======\n"
+                                    "unsaved \\textbf{x}\n"
+                                    ">>>>>>> REPLACE"
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                },
+            )
+
+        app.state.secrets_store.update_secrets(
+            {"openrouter_api_key": "sk-or-v1-router-test-key"}
+        )
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(mock_handler),
+            base_url="https://openrouter.ai/api/v1",
+        )
+        try:
+            app.state.openrouter_client = OpenRouterClient(
+                db=app.state.db,
+                secrets=app.state.secrets_store,
+                settings=app.state.settings,
+                registry=app.state.model_registry,
+                http_client=http_client,
+            )
+            app.state.chat_service.openrouter = app.state.openrouter_client
+
+            proj_res = client.post("/api/projects", json={"name": "Buffer Trim"}, headers=headers)
+            assert proj_res.status_code == 201
+            project_id = proj_res.json()["project_id"]
+
+            # Disk content lacks "unsaved \badcmd{x}", only present in unsaved buffer_text
+            unsaved = (
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "unsaved \\badcmd{x}\n"
+                "\\end{document}\n"
+            )
+            autofix_res = client.post(
+                f"/api/projects/{project_id}/compile/autofix",
+                json={
+                    "diagnostic": {
+                        "severity": "error",
+                        "file_path": "main.tex",
+                        "line": 3,
+                        "message": "Undefined control sequence \\badcmd.",
+                        "context_lines": "l.3 unsaved \\badcmd{x}",
+                        "missing_package": None,
+                    },
+                    "model": "  anthropic/claude-3.7-sonnet  ",
+                    "buffer_text": unsaved,
+                },
+                headers=headers,
+            )
+            assert autofix_res.status_code == 200
+            hunks = autofix_res.json()["hunks"]
+            assert len(hunks) == 1
+            assert hunks[0]["original_text"] == "unsaved \\badcmd{x}"
+            assert hunks[0]["replacement_text"] == "unsaved \\textbf{x}"
+            assert sent_models and all(m == "anthropic/claude-3.7-sonnet" for m in sent_models)
+
+            chat_res = client.post(
+                f"/api/projects/{project_id}/chats",
+                json={"title": "Trimmed Model"},
+                headers=headers,
+            )
+            chat_id = chat_res.json()["chat_id"]
+            msg_res = client.post(
+                f"/api/projects/{project_id}/chats/{chat_id}/messages",
+                json={
+                    "prompt": "Fix the command.",
+                    "model": "  anthropic/claude-3.7-sonnet  ",
+                    "profile_id": "writing",
+                    "active_file": "main.tex",
+                    "buffer_text": unsaved,
+                },
+                headers=headers,
+            )
+            assert msg_res.status_code == 200
+            assert all(m == "anthropic/claude-3.7-sonnet" for m in sent_models)
+        finally:
+            import asyncio
+
+            asyncio.run(http_client.aclose())
+
+
+def test_router_dunder_auto_local_bypass_slot_conflict_autofix_model_and_selection(
+    tmp_path: Path,
+) -> None:
+    from app.ai.model_registry import EnabledModel
+
+    settings = bootstrap_data_dir(tmp_path / "data").model_copy(
+        update={
+            "workspace_password": "ai-router-pass",
+            "privacy_consent_accepted": False,
+            "smart_routing_enabled": True,
+            "smart_routing_model": "openai/gpt-4o",
+        }
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        headers = _login_and_get_csrf(client)
+        app.state.model_registry.enable(
+            EnabledModel(
+                id="local-qwen",
+                name="Local Qwen",
+                context_length=32768,
+                prompt_price_per_token=0.0,
+                completion_price_per_token=0.0,
+                supports_vision=False,
+                verified=True,
+                provider="local",
+                base_url="http://localhost:11434/v1",
+            )
+        )
+
+        local_calls: list[dict] = []
+        remote_calls: list[dict] = []
+
+        def router_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            if "localhost:11434" in str(request.url):
+                local_calls.append(body)
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Reply from local."}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+                    },
+                )
+            remote_calls.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "explain"}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+
+        import asyncio
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(router_handler))
+        try:
+            app.state.openrouter_client = OpenRouterClient(
+                db=app.state.db,
+                secrets=app.state.secrets_store,
+                settings=app.state.settings,
+                registry=app.state.model_registry,
+                http_client=http_client,
+            )
+            app.state.chat_service.openrouter = app.state.openrouter_client
+
+            proj_id = client.post("/api/projects", json={"name": "AutoLocal"}, headers=headers).json()["project_id"]
+            chat_id = client.post(
+                f"/api/projects/{proj_id}/chats", json={"title": "C1"}, headers=headers
+            ).json()["chat_id"]
+
+            # Local reply model bypasses remote smart routing (no PrivacyConsentRequiredError)
+            # and __auto__ + blank selection (even with positive start_line) resolves to explain.
+            msg_res = client.post(
+                f"/api/projects/{proj_id}/chats/{chat_id}/messages",
+                json={
+                    "prompt": "Make this shorter?",
+                    "model": "local-qwen",
+                    "profile_id": "__auto__",
+                    "selection": {"text": "   ", "start_line": 3},
+                },
+                headers=headers,
+            )
+            assert msg_res.status_code == 200
+            assert msg_res.json()["profile_id"] == "explain"
+            assert len(remote_calls) == 0
+            assert len(local_calls) == 1
+
+            # propose_compile_autofix validates enabled model upfront -> 403 for disabled model.
+            bad_model_res = client.post(
+                f"/api/projects/{proj_id}/compile/autofix",
+                json={
+                    "diagnostic": {
+                        "severity": "error",
+                        "file_path": "main.tex",
+                        "line": 1,
+                        "message": "Err",
+                    },
+                    "model": "vendor/not-enabled",
+                },
+                headers=headers,
+            )
+            assert bad_model_res.status_code == 403
+
+            # start_slot reserves active-run slot before smart routing runs.
+            with app.state.chat_run_manager.start_slot():
+                conflict_res = client.post(
+                    f"/api/projects/{proj_id}/chats/{chat_id}/runs",
+                    json={
+                        "prompt": "Explain this.",
+                        "model": "anthropic/claude-3.7-sonnet",
+                        "profile_id": "__auto__",
+                    },
+                    headers=headers,
+                )
+                assert conflict_res.status_code == 409
+                assert len(remote_calls) == 0
+        finally:
+            asyncio.run(http_client.aclose())
