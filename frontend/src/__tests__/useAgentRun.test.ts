@@ -589,3 +589,305 @@ test("test_conflict_409_preserves_hunks_and_resyncs_active_run_and_empty_hunks_o
   });
   expect(result.current.pendingHunksByChat[chatScopeKey("p2", "c2")]).toBeUndefined();
 });
+
+test("test_preserves_unreviewed_hunks_across_runs_stop_error_and_resolves_by_id", async () => {
+  const sse1 = makeSseStream();
+  const sse2 = makeSseStream();
+  const sse3 = makeSseStream();
+  const sse4 = makeSseStream();
+  const sse5 = makeSseStream();
+  let runCounter = 0;
+
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/ai/runs/active") {
+      return jsonResponse({ run: null });
+    }
+    if (url === "/api/projects/p1/chats/c1/runs" && init?.method === "POST") {
+      runCounter += 1;
+      return jsonResponse(
+        { run_id: `run-${runCounter}`, project_id: "p1", chat_id: "c1", status: "running" },
+        201
+      );
+    }
+    if (url === "/api/ai/runs/run-1/events") return sseResponse(sse1.stream);
+    if (url === "/api/ai/runs/run-2/events") return sseResponse(sse2.stream);
+    if (url === "/api/ai/runs/run-3/events") return sseResponse(sse3.stream);
+    if (url === "/api/ai/runs/run-4/events") return sseResponse(sse4.stream);
+    if (url === "/api/ai/runs/run-5/events") return sseResponse(sse5.stream);
+    if (url.endsWith("/stop") && init?.method === "POST") {
+      sse4.pushEvent("stopped", {
+        type: "stopped",
+        run_id: "run-4",
+        project_id: "p1",
+        chat_id: "c1",
+      });
+      sse4.close();
+      return jsonResponse({ status: "stopped" });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const { result } = renderHook(() => useAgentRun());
+
+  // 1. First run produces h1
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "First edit",
+      model: "openai/gpt-4o",
+    });
+  });
+  await act(async () => {
+    sse1.pushEvent("done", {
+      type: "done",
+      project_id: "p1",
+      chat_id: "c1",
+      reply: "Done 1",
+      hunks: [makeHunk("h1")],
+    });
+    sse1.close();
+  });
+  await waitFor(() => {
+    expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual(["h1"]);
+  });
+
+  // 2. Follow-up run starts and ends with empty hunks -> h1 must remain!
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Explain",
+      model: "openai/gpt-4o",
+    });
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual(["h1"]);
+  await act(async () => {
+    sse2.pushEvent("done", {
+      type: "done",
+      project_id: "p1",
+      chat_id: "c1",
+      reply: "Explanation",
+      hunks: [],
+    });
+    sse2.close();
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual(["h1"]);
+
+  // 3. Third run adds h2 -> h1 and h2 merged and preserved
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Second edit",
+      model: "openai/gpt-4o",
+    });
+  });
+  await act(async () => {
+    sse3.pushEvent("done", {
+      type: "done",
+      project_id: "p1",
+      chat_id: "c1",
+      reply: "Done 3",
+      hunks: [makeHunk("h2")],
+    });
+    sse3.close();
+  });
+  await waitFor(() => {
+    expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual([
+      "h1",
+      "h2",
+    ]);
+  });
+
+  // 4. Fourth run invokes stopRun -> h1 and h2 remain preserved
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Stopped run",
+      model: "openai/gpt-4o",
+    });
+  });
+  await act(async () => {
+    await result.current.stopRun();
+  });
+  await waitFor(() => {
+    expect(result.current.activeRun).toBeNull();
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual([
+    "h1",
+    "h2",
+  ]);
+
+  // 5. Fifth run emits SSE error -> h1 and h2 still remain preserved
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Errored run",
+      model: "openai/gpt-4o",
+    });
+  });
+  await act(async () => {
+    sse5.pushEvent("error", {
+      type: "error",
+      run_id: "run-5",
+      project_id: "p1",
+      chat_id: "c1",
+      detail: "Model error",
+    });
+    sse5.close();
+  });
+  await waitFor(() => {
+    expect(result.current.activeRun).toBeNull();
+    expect(result.current.errorByChat[chatScopeKey("p1", "c1")]).toBe("Model error");
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual([
+    "h1",
+    "h2",
+  ]);
+
+  // 6. resolveAnyHunk removes h1 regardless of activeChatId
+  act(() => {
+    result.current.resolveAnyHunk?.("h1");
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual([
+    "h2",
+  ]);
+});
+
+test("test_done_clears_prior_409_error_defaults_profile_auto_and_clearProjectHunks_scopes_project", async () => {
+  const sseActive = makeSseStream();
+  const sseP2 = makeSseStream();
+  let startCount = 0;
+  const sentBodies: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/ai/runs/active") {
+      return jsonResponse({
+        run:
+          startCount === 1
+            ? {
+                run_id: "run-active-1",
+                project_id: "p1",
+                chat_id: "c1",
+                profile_id: "writing",
+                status: "running",
+              }
+            : null,
+      });
+    }
+    if (url === "/api/projects/p1/chats/c1/runs" && init?.method === "POST") {
+      startCount += 1;
+      sentBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return jsonResponse({ detail: "Run already active" }, 409);
+    }
+    if (url === "/api/projects/p2/chats/c2/runs" && init?.method === "POST") {
+      sentBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return jsonResponse(
+        { run_id: "run-p2", project_id: "p2", chat_id: "c2", status: "running" },
+        201
+      );
+    }
+    if (url === "/api/ai/runs/run-active-1/events") return sseResponse(sseActive.stream);
+    if (url === "/api/ai/runs/run-p2/events") return sseResponse(sseP2.stream);
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const { result } = renderHook(() => useAgentRun());
+
+  // 409 sets errorByChat["p1:c1"] and resyncs to run-active-1
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Retry",
+      model: "openai/gpt-4o",
+    });
+  });
+  expect(sentBodies[0].profile_id).toBe("auto");
+  expect(result.current.errorByChat[chatScopeKey("p1", "c1")]).toBe("Run already active");
+  await waitFor(() => {
+    expect(result.current.activeRun?.runId).toBe("run-active-1");
+  });
+
+  // done clears stale 409 errorByChat["p1:c1"] and stores hunks
+  await act(async () => {
+    sseActive.pushEvent("done", {
+      type: "done",
+      run_id: "run-active-1",
+      project_id: "p1",
+      chat_id: "c1",
+      reply: "Completed",
+      hunks: [makeHunk("h-p1")],
+    });
+    sseActive.close();
+  });
+  await waitFor(() => {
+    expect(result.current.activeRun).toBeNull();
+  });
+  expect(result.current.errorByChat[chatScopeKey("p1", "c1")]).toBeUndefined();
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]?.map((h) => h.hunk_id)).toEqual(["h-p1"]);
+
+  // Add hunk to p2:c2 then clearProjectHunks("p1") -> p2:c2 survives
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p2",
+      chatId: "c2",
+      prompt: "Edit p2",
+      model: "openai/gpt-4o",
+    });
+  });
+  await act(async () => {
+    sseP2.pushEvent("done", {
+      type: "done",
+      run_id: "run-p2",
+      project_id: "p2",
+      chat_id: "c2",
+      reply: "Done p2",
+      hunks: [makeHunk("h-p2")],
+    });
+    sseP2.close();
+  });
+  await waitFor(() => {
+    expect(result.current.pendingHunksByChat[chatScopeKey("p2", "c2")]?.map((h) => h.hunk_id)).toEqual(["h-p2"]);
+  });
+
+  act(() => {
+    result.current.clearProjectHunks?.("p1");
+  });
+  expect(result.current.pendingHunksByChat[chatScopeKey("p1", "c1")]).toBeUndefined();
+  expect(result.current.pendingHunksByChat[chatScopeKey("p2", "c2")]?.map((h) => h.hunk_id)).toEqual(["h-p2"]);
+});
+
+test("test_surfaces_active_run_check_error_and_409_resync_failure", async () => {
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/ai/runs/active") {
+      return jsonResponse({ detail: "Active run check down" }, 503);
+    }
+    if (url === "/api/projects/p1/chats/c1/runs" && init?.method === "POST") {
+      return jsonResponse({ detail: "Already running" }, 409);
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  const { result } = renderHook(() => useAgentRun());
+  await waitFor(() => {
+    expect(result.current.activeRunCheckError).toBe("Active run check down");
+  });
+
+  await act(async () => {
+    await result.current.startRun({
+      projectId: "p1",
+      chatId: "c1",
+      prompt: "Hi",
+      model: "openai/gpt-4o",
+    });
+  });
+  expect(result.current.errorByChat[chatScopeKey("p1", "c1")]).toContain("Already running");
+  expect(result.current.errorByChat[chatScopeKey("p1", "c1")]).toContain("Active run check down");
+});

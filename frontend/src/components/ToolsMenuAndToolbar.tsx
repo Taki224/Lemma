@@ -1,7 +1,24 @@
 import React, { useState, useEffect } from "react";
-import { type IntegrityAssessmentItem, type ProposedHunkItem } from "./DiffExtension";
+import {
+  type IntegrityAssessmentItem,
+  type ProposedHunkItem,
+  createFetchTimeout,
+  readHttpErrorDetail,
+  resolveCsrfToken,
+} from "./DiffExtension";
 import { SanitizedMarkdown } from "./FloatingChatBar";
 import { useEnabledModels } from "../context/EnabledModelsContext";
+
+function parseHeaderStringList(raw: string | null, headerName: string): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
+  } catch (err) {
+    console.warn(`Malformed ${headerName} header JSON:`, err);
+    return [];
+  }
+}
 
 export interface SelectionQuickActionBarProps {
   projectId: string;
@@ -10,6 +27,7 @@ export interface SelectionQuickActionBarProps {
   startLine: number;
   endLine: number;
   csrfToken: string;
+  editorEtag?: string | null;
   model?: string;
   onHunkProposed?: (hunk: ProposedHunkItem) => void;
   onClose?: () => void;
@@ -22,6 +40,7 @@ export function SelectionQuickActionBar({
   startLine,
   endLine,
   csrfToken,
+  editorEtag,
   model: modelProp,
   onHunkProposed,
   onClose,
@@ -43,26 +62,32 @@ export function SelectionQuickActionBar({
     setLoadingAction(action);
     setErrorMsg(null);
 
+    const { signal, cleanup } = createFetchTimeout(60000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/tools/quick-action`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-        },
-        body: JSON.stringify({
-          file_path: filePath,
-          start_line: startLine,
-          end_line: endLine,
-          selected_text: selectedText,
-          action,
-          model,
-        }),
-      });
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/tools/quick-action`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": resolveCsrfToken(csrfToken),
+          },
+          body: JSON.stringify({
+            file_path: filePath,
+            start_line: startLine,
+            end_line: endLine,
+            selected_text: selectedText,
+            action,
+            model,
+            ...(editorEtag ? { editor_etag: editorEtag } : {}),
+          }),
+          ...(signal ? { signal } : {}),
+        }
+      );
 
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || `Action ${action} failed with status ${res.status}`);
+        const detail = await readHttpErrorDetail(res, `Action ${action} failed`);
+        throw new Error(detail);
       }
 
       const data = await res.json();
@@ -89,8 +114,13 @@ export function SelectionQuickActionBar({
         });
       }
     } catch (err: any) {
-      setErrorMsg(err.message || String(err));
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? `Action ${action} timed out.`
+          : err?.message || String(err);
+      setErrorMsg(msg);
     } finally {
+      cleanup();
       setLoadingAction(null);
     }
   };
@@ -212,21 +242,34 @@ export function HealthCheckModal({
   const runHealthCheck = async () => {
     setLoading(true);
     setErrorMsg(null);
+    const { signal, cleanup } = createFetchTimeout(60000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/tools/health-check`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-        },
-        body: JSON.stringify({ root_tex: rootTex }),
-      });
-      if (!res.ok) throw new Error("Health check failed");
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/tools/health-check`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": resolveCsrfToken(csrfToken),
+          },
+          body: JSON.stringify({ root_tex: rootTex }),
+          ...(signal ? { signal } : {}),
+        }
+      );
+      if (!res.ok) {
+        const detail = await readHttpErrorDetail(res, "Health check failed");
+        throw new Error(detail);
+      }
       const data = await res.json();
       setReport(data);
     } catch (err: any) {
-      setErrorMsg(err.message || String(err));
+      setErrorMsg(
+        err instanceof Error && err.name === "AbortError"
+          ? "Health check timed out."
+          : err?.message || String(err)
+      );
     } finally {
+      cleanup();
       setLoading(false);
     }
   };
@@ -356,6 +399,7 @@ export interface VisualToLatexModalProps {
   onClose: () => void;
   onHunkProposed?: (hunk: ProposedHunkItem) => void;
   filePath?: string;
+  model?: string;
 }
 
 export function VisualToLatexModal({
@@ -365,7 +409,17 @@ export function VisualToLatexModal({
   onClose,
   onHunkProposed,
   filePath = "main.tex",
+  model: modelProp,
 }: VisualToLatexModalProps): React.ReactElement | null {
+  const { models: enabledModels } = useEnabledModels();
+  const visionModels = enabledModels.filter((m) => m.supports_vision);
+  const imageModels = visionModels.length > 0 ? visionModels : enabledModels;
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const resolvedImageModel =
+    modelProp ??
+    (imageModels.some((m) => m.id === selectedModel) ? selectedModel : imageModels[0]?.id ?? "");
+  const selectedModelInfo = enabledModels.find((m) => m.id === resolvedImageModel);
+
   const [tab, setTab] = useState<"csv" | "image">("csv");
   const [csvText, setCsvText] = useState<string>("");
   const [caption, setCaption] = useState<string>("");
@@ -379,10 +433,14 @@ export function VisualToLatexModal({
   if (!isOpen) return null;
 
   const handleConvert = async () => {
+    const convertTab = tab;
+    const convertModel = resolvedImageModel;
+    const convertModelInfo = selectedModelInfo;
     setLoading(true);
     setErrorMsg(null);
     setResult(null);
 
+    const { signal, cleanup } = createFetchTimeout(60000);
     try {
       let body: any = {
         caption,
@@ -391,7 +449,7 @@ export function VisualToLatexModal({
         target_format: targetFormat,
       };
 
-      if (tab === "csv") {
+      if (convertTab === "csv") {
         if (!csvText.trim()) throw new Error("Please enter CSV or TSV data.");
         body.csv_text = csvText;
       } else {
@@ -407,30 +465,58 @@ export function VisualToLatexModal({
         });
         reader.readAsDataURL(imageFile);
         body.image_base64 = await base64Promise;
+        if (convertModel) {
+          body.model = convertModel;
+        }
       }
 
-      const res = await fetch(`/api/projects/${projectId}/tools/visual-to-latex`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-        },
-        body: JSON.stringify(body),
-      });
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/tools/visual-to-latex`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": resolveCsrfToken(csrfToken),
+          },
+          body: JSON.stringify(body),
+          ...(signal ? { signal } : {}),
+        }
+      );
 
       if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || "Conversion failed");
+        const detail = await readHttpErrorDetail(res, "Conversion failed");
+        throw new Error(detail);
       }
 
       const data = await res.json();
       setResult(data);
       if (data.hunk && onHunkProposed) {
-        onHunkProposed(data.hunk);
+        if (convertTab === "csv") {
+          onHunkProposed({
+            ...data.hunk,
+            source_surface: "quick_action",
+            model_id: "",
+            model_display_name: "",
+            provider: "local",
+          });
+        } else {
+          onHunkProposed({
+            ...data.hunk,
+            source_surface: "quick_action",
+            model_id: convertModel,
+            model_display_name: convertModelInfo?.name || convertModel,
+            provider: convertModelInfo?.provider || "openrouter",
+          });
+        }
       }
     } catch (err: any) {
-      setErrorMsg(err.message || String(err));
+      setErrorMsg(
+        err instanceof Error && err.name === "AbortError"
+          ? "Conversion timed out."
+          : err?.message || String(err)
+      );
     } finally {
+      cleanup();
       setLoading(false);
     }
   };
@@ -487,6 +573,24 @@ export function VisualToLatexModal({
               <option value="booktabs">booktabs Table</option>
               <option value="tikz">TikZ Diagram</option>
             </select>
+
+            {imageModels.length > 0 && !modelProp && (
+              <>
+                <label htmlFor="visual-model-select">Vision Model</label>
+                <select
+                  id="visual-model-select"
+                  aria-label="Vision Model"
+                  value={resolvedImageModel}
+                  onChange={(e) => setSelectedModel(e.target.value)}
+                >
+                  {imageModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
 
             <label htmlFor="image-file-input">Select Image</label>
             <input
@@ -597,34 +701,45 @@ export function ExportModal({
   const handleExport = async () => {
     setLoading(true);
     setErrorMsg(null);
+    const { signal, cleanup } = createFetchTimeout(120000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/export`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-        },
-        body: JSON.stringify({ root_tex: rootTex }),
-      });
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/export`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": resolveCsrfToken(csrfToken),
+          },
+          body: JSON.stringify({ root_tex: rootTex }),
+          ...(signal ? { signal } : {}),
+        }
+      );
 
       if (!res.ok) {
-        throw new Error(`Export failed with status ${res.status}`);
+        const detail = await readHttpErrorDetail(res, "Export failed");
+        throw new Error(detail);
       }
 
       const verifiedPassed = res.headers.get("x-verification-passed") === "true";
-      const includedStr = res.headers.get("x-included-files") || "[]";
-      const strippedStr = res.headers.get("x-stripped-files") || "[]";
+      const includedStr = res.headers.get("x-included-files");
+      const strippedStr = res.headers.get("x-stripped-files");
       const blob = await res.blob();
 
       setExportData({
         verificationPassed: verifiedPassed,
-        includedFiles: JSON.parse(includedStr),
-        strippedFiles: JSON.parse(strippedStr),
+        includedFiles: parseHeaderStringList(includedStr, "x-included-files"),
+        strippedFiles: parseHeaderStringList(strippedStr, "x-stripped-files"),
         blob,
       });
     } catch (err: any) {
-      setErrorMsg(err.message || String(err));
+      setErrorMsg(
+        err instanceof Error && err.name === "AbortError"
+          ? "Export timed out."
+          : err?.message || String(err)
+      );
     } finally {
+      cleanup();
       setLoading(false);
     }
   };
@@ -730,6 +845,7 @@ export interface ToolsMenuModalProps {
   onJumpToLine?: (filePath: string, line: number) => void;
   rootTex?: string;
   filePath?: string;
+  model?: string;
 }
 
 export function ToolsMenuModal({
@@ -742,6 +858,7 @@ export function ToolsMenuModal({
   onJumpToLine,
   rootTex = "main.tex",
   filePath = "main.tex",
+  model,
 }: ToolsMenuModalProps): React.ReactElement | null {
   if (!isOpen) return null;
 
@@ -765,6 +882,7 @@ export function ToolsMenuModal({
           onClose={onClose}
           onHunkProposed={onHunkProposed}
           filePath={filePath}
+          model={model}
         />
       )}
       {initialTab === "export" && (

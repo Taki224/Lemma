@@ -3,8 +3,12 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { test, expect, vi } from "vitest";
 import {
   CandidateSourcesTray,
+  acceptHunkWithCitationDecision,
   type CandidateSourceItem,
 } from "../components/CandidateSourcesTray";
+import { EditorState } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { inlineDiffExtension, type ProposedHunkItem } from "../components/DiffExtension";
 
 test("test_renders_abstract_only_badge_and_pdf_upgrade_button", async () => {
   const stagedCandidates: CandidateSourceItem[] = [
@@ -277,4 +281,341 @@ test("test_plain_language_title", () => {
   expect(screen.getByText("Papers the AI suggests (1)")).toBeInTheDocument();
   expect(screen.queryByText(/Candidate Sources Staging Tray/i)).toBeNull();
   expect(screen.queryByText(/Staged papers never modify/i)).toBeNull();
+});
+
+test("test_accept_hunk_with_citation_decision_prechecks_anchor_and_reports_partial_failure", async () => {
+  const unanchoredHunk: ProposedHunkItem = {
+    hunk_id: "h-unanchored",
+    file_path: "main.tex",
+    base_etag: "etag-1",
+    start_line: 1,
+    end_line: 1,
+    original_text: "Text that no longer exists",
+    replacement_text: "New text \\cite{smith2024}",
+    cite_keys: ["smith2024"],
+    unknown_cite_keys: [],
+    overlap_warnings: [],
+    claim_evidence: [],
+    injection_warning: false,
+  };
+  const state = EditorState.create({
+    doc: "Completely different buffer content",
+    extensions: [inlineDiffExtension([unanchoredHunk])],
+  });
+  const view = new EditorView({ state });
+
+  const mockFetch = vi.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      accepted_cite_keys: ["smith2024"],
+      rejected_cite_keys: [],
+      key_remapping: {},
+      zotero_pushed_keys: [],
+      bib_etag: "b1",
+    }),
+  }));
+
+  const blocked = await acceptHunkWithCitationDecision({
+    view,
+    currentEtag: "etag-1",
+    hunk: unanchoredHunk,
+    projectId: "proj-1",
+    acceptedCiteKeys: ["smith2024"],
+    rejectedCiteKeys: [],
+    csrfToken: "tok",
+    fetchImpl: mockFetch as unknown as typeof fetch,
+  });
+
+  expect(blocked.accepted).toBe(false);
+  expect(blocked.conflict).toBe(true);
+  // Pre-check prevented mutating bibliography before anchoring failed
+  expect(mockFetch).not.toHaveBeenCalled();
+
+  // If decision succeeds but file PUT returns 500, error explains bibliography vs file state
+  const anchoredHunk: ProposedHunkItem = {
+    ...unanchoredHunk,
+    hunk_id: "h-anchored",
+    original_text: "Completely different buffer content",
+  };
+  const view2 = new EditorView({
+    state: EditorState.create({
+      doc: "Completely different buffer content",
+      extensions: [inlineDiffExtension([anchoredHunk])],
+    }),
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ detail: "Disk error" }),
+    }))
+  );
+  const partial = await acceptHunkWithCitationDecision({
+    view: view2,
+    currentEtag: "etag-1",
+    hunk: anchoredHunk,
+    projectId: "proj-1",
+    acceptedCiteKeys: ["smith2024"],
+    rejectedCiteKeys: [],
+    csrfToken: "tok",
+    fetchImpl: mockFetch as unknown as typeof fetch,
+  });
+  expect(partial.accepted).toBe(false);
+  expect(partial.decision?.accepted_cite_keys).toEqual(["smith2024"]);
+  expect(partial.blockedReason).toMatch(/bibliography citations were updated/i);
+});
+
+test("test_clears_banners_on_project_switch_and_surfaces_http_error_and_refreshes", async () => {
+  let fetchCount = 0;
+  const fetchMock = vi.fn(async (url: string) => {
+    fetchCount += 1;
+    if (String(url).includes("/projects/p1/candidates")) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ detail: "DB offline" }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        candidates: fetchCount >= 3 ? [makeCandidate("fresh2026")] : [],
+      }),
+    };
+  });
+
+  const { rerender } = render(
+    <CandidateSourcesTray
+      projectId="p1"
+      initialCandidates={[]}
+      fetchImpl={fetchMock as unknown as typeof fetch}
+      refreshKey={0}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole("alert").textContent).toBe("DB offline");
+  });
+
+  // Switching project clears stale alert banner
+  rerender(
+    <CandidateSourcesTray
+      projectId="p2"
+      initialCandidates={[]}
+      fetchImpl={fetchMock as unknown as typeof fetch}
+      refreshKey={0}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  // Bumping refreshKey re-fetches candidates
+  rerender(
+    <CandidateSourcesTray
+      projectId="p2"
+      initialCandidates={[]}
+      fetchImpl={fetchMock as unknown as typeof fetch}
+      refreshKey={1}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.getByText("Papers the AI suggests (1)")).toBeInTheDocument();
+  });
+});
+
+test("test_clears_stale_candidates_on_project_switch_and_error_and_guards_in_flight_mutations", async () => {
+  let decisionResolve!: (value: unknown) => void;
+  const decisionPromise = new Promise((r) => {
+    decisionResolve = r;
+  });
+
+  const fetchMock = vi.fn(async (url: string) => {
+    const s = String(url);
+    if (s.includes("/projects/p1/candidates/decision")) {
+      return decisionPromise as Promise<Response>;
+    }
+    if (s.includes("/projects/p1/candidates")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [makeCandidate("p1key2026")] }),
+      };
+    }
+    if (s.includes("/projects/p2/candidates")) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ detail: "P2 error" }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ candidates: [] }),
+    };
+  }) as unknown as typeof fetch;
+
+  const onDecisionApplied = vi.fn();
+
+  const { rerender } = render(
+    <CandidateSourcesTray
+      projectId="p1"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+      onDecisionApplied={onDecisionApplied}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "Papers the AI suggests (1)" })).toBeInTheDocument();
+  });
+
+  // Expand p1 tray and trigger Accept while switching to p2 mid-flight
+  fireEvent.click(screen.getByRole("button", { name: "Papers the AI suggests (1)" }));
+  fireEvent.click(screen.getByRole("button", { name: /Accept citation p1key2026/i }));
+
+  // Switch to p2 where candidate fetch fails -> p1 candidates must disappear immediately and stay gone
+  rerender(
+    <CandidateSourcesTray
+      projectId="p2"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+      onDecisionApplied={onDecisionApplied}
+    />
+  );
+
+  expect(screen.queryByTestId("candidate-card-p1key2026")).toBeNull();
+  await waitFor(() => {
+    expect(screen.getByRole("alert").textContent).toBe("P2 error");
+  });
+  expect(screen.queryByRole("button", { name: /Papers the AI suggests/i })).toBeNull();
+
+  // Resolve in-flight p1 decision after switching to p2 -> must not invoke onDecisionApplied or set p1 status on p2
+  decisionResolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      accepted_cite_keys: ["p1key2026"],
+      rejected_cite_keys: [],
+      key_remapping: {},
+      zotero_pushed_keys: [],
+      bib_etag: "b2",
+    }),
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(onDecisionApplied).not.toHaveBeenCalled();
+  expect(screen.queryByText(/Citation decisions updated/i)).toBeNull();
+});
+
+test("test_clears_stale_load_error_when_subsequent_refresh_succeeds_with_empty_list", async () => {
+  let attempt = 0;
+  const fetchMock = vi.fn(async () => {
+    attempt += 1;
+    if (attempt === 1) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ detail: "Temporary load failure" }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ candidates: [] }),
+    };
+  }) as unknown as typeof fetch;
+
+  const { rerender } = render(
+    <CandidateSourcesTray
+      projectId="p1"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+      refreshKey={0}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole("alert").textContent).toBe("Temporary load failure");
+  });
+
+  rerender(
+    <CandidateSourcesTray
+      projectId="p1"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+      refreshKey={1}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+  expect(screen.queryByTestId("candidate-sources-tray")).toBeNull();
+});
+
+test("test_guards_decision_catch_against_project_switch", async () => {
+  let rejectDecision!: (err: Error) => void;
+  const decisionPromise = new Promise((_resolve, reject) => {
+    rejectDecision = reject;
+  });
+
+  const fetchMock = vi.fn(async (url: string) => {
+    const s = String(url);
+    if (s.includes("/projects/p1/candidates/decision")) {
+      return decisionPromise as Promise<Response>;
+    }
+    if (s.includes("/projects/p1/candidates")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [makeCandidate("p1key2026")] }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ candidates: [] }),
+    };
+  }) as unknown as typeof fetch;
+
+  const { rerender } = render(
+    <CandidateSourcesTray
+      projectId="p1"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole("button", { name: "Papers the AI suggests (1)" })).toBeInTheDocument();
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Papers the AI suggests (1)" }));
+  fireEvent.click(screen.getByRole("button", { name: /Accept citation p1key2026/i }));
+
+  rerender(
+    <CandidateSourcesTray
+      projectId="p2"
+      initialCandidates={[]}
+      fetchImpl={fetchMock}
+    />
+  );
+
+  await waitFor(() => {
+    expect(screen.queryByTestId("candidate-sources-tray")).toBeNull();
+  });
+
+  rejectDecision(new Error("Network error on p1"));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByTestId("candidate-sources-tray")).toBeNull();
 });

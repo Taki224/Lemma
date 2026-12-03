@@ -9,7 +9,13 @@ import {
 import { LatexEditor, type EditorContextSnapshot, type LatexDiagnosticItem } from "./components/LatexEditor";
 import { PdfPreview, type ForwardHighlightBox } from "./components/PdfPreview";
 import { FloatingChatBar } from "./components/FloatingChatBar";
-import { type ProposedHunkItem } from "./components/DiffExtension";
+import {
+  type ProposedHunkItem,
+  createFetchTimeout,
+  encodeProjectFileUrl,
+  normalizeFilePath,
+  resolveCsrfToken as resolveSharedCsrfToken,
+} from "./components/DiffExtension";
 import { ZoteroWizardModal } from "./components/ZoteroWizardModal";
 import { GitHubConnectorModal, type GithubSyncResult } from "./components/GitHubConnectorModal";
 import { CandidateSourcesTray } from "./components/CandidateSourcesTray";
@@ -88,9 +94,44 @@ export function App(): React.ReactElement {
   const [fileLoadNonce, setFileLoadNonce] = useState<number>(0);
   const githubReloadBlockedRef = useRef<boolean>(false);
   githubReloadBlockedRef.current = githubReloadBlocked;
+  const fileEtagRef = useRef<string | null>(null);
+  fileEtagRef.current = fileEtag;
+  const knownEtagsRef = useRef<Record<string, string>>({});
+  const fileSaveCounterRef = useRef<Record<string, number>>({});
+  const fileMutationQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
   activeProjectIdRef.current = activeProject?.project_id ?? null;
   activeFileRef.current = activeFile;
   dirtyBuffersRef.current = dirtyBuffers;
+
+  const recordKnownFileSave = (projectId: string, filePath: string, etag: string | null) => {
+    const key = `${projectId}:${normalizeFilePath(filePath)}`;
+    if (etag) knownEtagsRef.current[key] = etag;
+    fileSaveCounterRef.current[key] = (fileSaveCounterRef.current[key] ?? 0) + 1;
+  };
+
+  const clearProjectEtags = (projectId: string) => {
+    const prefix = `${projectId}:`;
+    for (const k of Object.keys(knownEtagsRef.current)) {
+      if (k.startsWith(prefix)) delete knownEtagsRef.current[k];
+    }
+  };
+
+  const enqueueProjectFileMutation = useCallback(
+    (projectId: string, filePath: string, task: () => Promise<unknown>): Promise<unknown> => {
+      const key = `${projectId}:${normalizeFilePath(filePath)}`;
+      const prev = fileMutationQueuesRef.current.get(key) ?? Promise.resolve();
+      const run = prev.then(task);
+      const tail = run.catch(() => undefined);
+      fileMutationQueuesRef.current.set(key, tail);
+      tail.finally(() => {
+        if (fileMutationQueuesRef.current.get(key) === tail) {
+          fileMutationQueuesRef.current.delete(key);
+        }
+      });
+      return run;
+    },
+    []
+  );
   useEffect(() => {
     flashOnMountRef.current = false;
   });
@@ -119,12 +160,15 @@ export function App(): React.ReactElement {
     refreshKey: editorReloadKey + fileLoadNonce,
   });
 
+  const [candidatesRefreshKey, setCandidatesRefreshKey] = useState<number>(0);
+
   const agentRun = useAgentRun({
     disabled: !authenticated,
     csrfToken: csrfToken || undefined,
     onRunFinished: ({ projectId, chatId }) => {
       if (projectId === activeProjectIdRef.current) {
         handleChatActivity(chatId, chatId === activeChatIdRef.current);
+        setCandidatesRefreshKey((k) => k + 1);
       }
     },
   });
@@ -137,6 +181,31 @@ export function App(): React.ReactElement {
     () => [...activeChatHunks, ...manualHunks],
     [activeChatHunks, manualHunks],
   );
+  const normalizedActiveFile = normalizeFilePath(activeFile);
+  const otherFileHunks = useMemo(
+    () =>
+      proposedHunks.filter(
+        (h) => normalizeFilePath(h.file_path) !== normalizedActiveFile
+      ),
+    [proposedHunks, normalizedActiveFile],
+  );
+  const otherFileEntries = useMemo(() => {
+    const grouped = new Map<string, { displayPath: string; count: number; line: number }>();
+    for (const h of otherFileHunks) {
+      const norm = normalizeFilePath(h.file_path);
+      const existing = grouped.get(norm);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        grouped.set(norm, {
+          displayPath: norm || h.file_path,
+          count: 1,
+          line: h.start_line || 1,
+        });
+      }
+    }
+    return Array.from(grouped.entries());
+  }, [otherFileHunks]);
   const [zoteroWizardOpen, setZoteroWizardOpen] = useState<boolean>(false);
   const [zoteroPullBusy, setZoteroPullBusy] = useState<boolean>(false);
   const [zoteroDisconnectBusy, setZoteroDisconnectBusy] = useState<boolean>(false);
@@ -207,9 +276,13 @@ export function App(): React.ReactElement {
     const projectId = activeProject.project_id;
     const modelInfo = activeChatModelRef.current;
     const sourceSurface = hunk.source_surface || "chat";
-    const provider = hunk.provider || modelInfo?.provider || "openrouter";
-    const modelId = hunk.model_id ?? modelInfo?.id ?? "";
-    const modelDisplayName = hunk.model_display_name || modelInfo?.name || modelId;
+    const useChatFallback = sourceSurface === "chat";
+    const provider = hunk.provider || (useChatFallback ? modelInfo?.provider : undefined) || "openrouter";
+    const modelId = hunk.model_id ?? (useChatFallback ? modelInfo?.id : undefined) ?? "";
+    const modelDisplayName =
+      hunk.model_display_name !== undefined
+        ? hunk.model_display_name || modelId
+        : (useChatFallback ? modelInfo?.name : undefined) || modelId;
     try {
       const res = await fetch(`/api/projects/${projectId}/integrity/log`, {
         method: "POST",
@@ -388,23 +461,46 @@ export function App(): React.ReactElement {
   useEffect(() => {
     if (!activeProject || !activeFile) return;
     let active = true;
-    fetch(`/api/projects/${activeProject.project_id}/files/${activeFile}`)
+    const fetchAbort = new AbortController();
+    const { signal, cleanup } = createFetchTimeout(15000, fetchAbort.signal);
+    const targetProjectId = activeProject.project_id;
+    const targetFile = activeFile;
+    const targetKey = `${targetProjectId}:${normalizeFilePath(targetFile)}`;
+    const startSaveVersion = fileSaveCounterRef.current[targetKey] ?? 0;
+    fetch(encodeProjectFileUrl(targetProjectId, targetFile), ...(signal ? [{ signal }] : []))
       .then((res) => {
-        if (!res.ok) throw new Error("File fetch failed");
+        if (!res.ok) throw new Error(`File fetch failed (${res.status})`);
         return res.json();
       })
       .then((data: { content: string; etag: string; is_binary?: boolean }) => {
         if (!active) return;
-        const binary = isBinaryFilePath(activeFile, data.is_binary);
+        if ((fileSaveCounterRef.current[targetKey] ?? 0) !== startSaveVersion) return;
+        const binary = isBinaryFilePath(targetFile, data.is_binary);
+        if (typeof data.etag === "string" && data.etag) {
+          knownEtagsRef.current[targetKey] = data.etag;
+        }
         setFileIsBinary(binary);
         setFileContent(binary ? "" : data.content);
         setFileEtag(data.etag);
-        setFileContentPath(activeFile);
+        setFileContentPath(targetFile);
         setGithubReloadBlocked(false);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active || fetchAbort.signal.aborted) return;
+        console.warn("Failed to fetch active file:", err);
+        setSyncNotice(
+          err instanceof Error && err.name === "AbortError"
+            ? `Timed out loading ${targetFile}.`
+            : `Could not load ${targetFile}.`
+        );
+      })
+      .finally(() => {
+        cleanup();
+      });
     return () => {
       active = false;
+      fetchAbort.abort();
+      cleanup();
     };
   }, [activeProject, activeFile, fileLoadNonce]);
 
@@ -416,15 +512,29 @@ export function App(): React.ReactElement {
     setGithubLinked(false);
     if (!activeProjectId) return;
     let cancelled = false;
-    fetch(`/api/projects/${activeProjectId}/github`)
+    const fetchAbort = new AbortController();
+    const { signal, cleanup } = createFetchTimeout(15000, fetchAbort.signal);
+    fetch(
+      `/api/projects/${encodeURIComponent(activeProjectId)}/github`,
+      ...(signal ? [{ signal }] : [])
+    )
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { linked?: boolean } | null) => {
         if (cancelled || !data) return;
         setGithubLinked(Boolean(data.linked));
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled && !fetchAbort.signal.aborted) {
+          console.warn("Failed to fetch GitHub link status:", err);
+        }
+      })
+      .finally(() => {
+        cleanup();
+      });
     return () => {
       cancelled = true;
+      fetchAbort.abort();
+      cleanup();
     };
   }, [activeProjectId]);
 
@@ -434,31 +544,48 @@ export function App(): React.ReactElement {
     const pulledFile = activeFile;
     setZoteroPullBusy(true);
     setZoteroPullStatus(null);
+    const syncTimeout = createFetchTimeout(30000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/zotero/sync`, {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/zotero/sync`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken || (typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : ""),
+          "X-CSRF-Token": resolveSharedCsrfToken(csrfToken),
         },
         body: JSON.stringify({}),
+        ...(syncTimeout.signal ? { signal: syncTimeout.signal } : {}),
       });
+      syncTimeout.cleanup();
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setZoteroPullStatus(typeof data.detail === "string" ? data.detail : "Zotero sync failed.");
         return;
       }
       setZoteroPullStatus(`Zotero: ${Number(data.added_bib_count || 0)} added, ${Number(data.updated_bib_count || 0)} updated`);
-      const fileRes = await fetch(`/api/projects/${projectId}/files/${pulledFile}`);
-      if (!fileRes.ok || activeProjectIdRef.current !== projectId || activeFileRef.current !== pulledFile) return;
-      const fileData: { content: string; etag: string } = await fileRes.json();
-      setFileContent(fileData.content);
-      setFileEtag(fileData.etag);
-      setFileContentPath(pulledFile);
-      setEditorReloadKey((k) => k + 1);
-    } catch {
-      setZoteroPullStatus("Network error during Zotero sync.");
+      const fileTimeout = createFetchTimeout(15000);
+      try {
+        const fileRes = await fetch(
+          encodeProjectFileUrl(projectId, pulledFile),
+          ...(fileTimeout.signal ? [{ signal: fileTimeout.signal }] : [])
+        );
+        if (!fileRes.ok || activeProjectIdRef.current !== projectId || activeFileRef.current !== pulledFile) return;
+        const fileData: { content: string; etag: string } = await fileRes.json();
+        recordKnownFileSave(projectId, pulledFile, fileData.etag);
+        setFileContent(fileData.content);
+        setFileEtag(fileData.etag);
+        setFileContentPath(pulledFile);
+        setEditorReloadKey((k) => k + 1);
+      } finally {
+        fileTimeout.cleanup();
+      }
+    } catch (err) {
+      setZoteroPullStatus(
+        err instanceof Error && err.name === "AbortError"
+          ? "Zotero sync timed out."
+          : "Network error during Zotero sync."
+      );
     } finally {
+      syncTimeout.cleanup();
       setZoteroPullBusy(false);
     }
   };
@@ -571,17 +698,23 @@ export function App(): React.ReactElement {
   const handleDeleteChat = async (chatId: string): Promise<string | null> => {
     const projectId = activeProjectIdRef.current;
     if (!projectId) return "No active project.";
+    const { signal, cleanup } = createFetchTimeout(15000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/chats/${chatId}`, {
-        method: "DELETE",
-        headers: {
-          "X-CSRF-Token": resolveCsrfToken(),
-        },
-      });
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}`,
+        {
+          method: "DELETE",
+          headers: {
+            "X-CSRF-Token": resolveCsrfToken(),
+          },
+          ...(signal ? { signal } : {}),
+        }
+      );
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { detail?: string };
         return err.detail || "Could not delete chat.";
       }
+      agentRun.clearChatHunks(projectId, chatId);
       const list = await loadChats(projectId);
       if (activeProjectIdRef.current === projectId) {
         setChats(list);
@@ -590,16 +723,26 @@ export function App(): React.ReactElement {
         }
       }
       return null;
-    } catch {
-      return "Could not delete chat. Network error.";
+    } catch (err) {
+      return err instanceof Error && err.name === "AbortError"
+        ? "Could not delete chat. Request timed out."
+        : "Could not delete chat. Network error.";
+    } finally {
+      cleanup();
     }
   };
 
   // Unsaved buffers and the stale-PDF flag belong to one project: never carry them over to another.
   useEffect(() => {
+    dirtyBuffersRef.current = {};
     setDirtyBuffers((prev) => (Object.keys(prev).length === 0 ? prev : {}));
     setEditedSinceCompile(false);
     setManualHunks([]);
+    setFileContent("");
+    setFileEtag(null);
+    setFileContentPath(null);
+    setFileIsBinary(false);
+    setSyncNotice(null);
   }, [activeProjectId]);
 
   const [newProjectName, setNewProjectName] = useState<string>("");
@@ -677,38 +820,77 @@ export function App(): React.ReactElement {
     }
     const projectId = activeProjectIdRef.current;
     if (!projectId) return;
-    const pending = { ...dirtyBuffersRef.current };
-    const entries = Object.entries(pending);
-    if (entries.length === 0) return;
-    const token = csrfToken || (typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : "");
-    const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-      ? AbortSignal.timeout(30000)
-      : undefined;
-    for (const [path, content] of entries) {
-      const res = await fetch(`/api/projects/${projectId}/files/${path}`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": token,
-        },
-        body: JSON.stringify({ content }),
-        signal: timeout,
+    const pendingPaths = Object.keys(dirtyBuffersRef.current);
+    if (pendingPaths.length === 0) return;
+    const token = resolveSharedCsrfToken(csrfToken);
+
+    for (const path of pendingPaths) {
+      await enqueueProjectFileMutation(projectId, path, async () => {
+        if (activeProjectIdRef.current !== projectId) return;
+        const latestContent = dirtyBuffersRef.current[path];
+        if (latestContent === undefined) return;
+
+        const etagKey = `${projectId}:${normalizeFilePath(path)}`;
+        const expectedEtag =
+          knownEtagsRef.current[etagKey] ??
+          (normalizeFilePath(path) === normalizeFilePath(activeFileRef.current)
+            ? fileEtagRef.current
+            : null);
+
+        const bodyPayload: { content: string; expected_etag?: string } = {
+          content: latestContent,
+        };
+        if (expectedEtag) {
+          bodyPayload.expected_etag = expectedEtag;
+        }
+
+        const { signal, cleanup } = createFetchTimeout(30000);
+        try {
+          const res = await fetch(encodeProjectFileUrl(projectId, path), {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRF-Token": token,
+            },
+            body: JSON.stringify(bodyPayload),
+            ...(signal ? { signal } : {}),
+          });
+          if (res.status === 409) {
+            throw new Error(
+              `${path} was modified on disk (ETag conflict) before ${actionLabel}.`
+            );
+          }
+          if (!res.ok) {
+            throw new Error(`Could not save ${path} before ${actionLabel}.`);
+          }
+          const saved = (await res.json().catch(() => ({}))) as { etag?: string };
+          const nextEtag = typeof saved.etag === "string" ? saved.etag : null;
+          recordKnownFileSave(projectId, path, nextEtag);
+          if (
+            activeProjectIdRef.current === projectId &&
+            normalizeFilePath(path) === normalizeFilePath(activeFileRef.current)
+          ) {
+            if (nextEtag) setFileEtag(nextEtag);
+            setFileIsBinary(isBinaryFilePath(activeFileRef.current));
+            setFileContent(latestContent);
+            setFileContentPath(activeFileRef.current);
+            setGithubReloadBlocked(false);
+          }
+          if (dirtyBuffersRef.current[path] === latestContent) {
+            const nextRef = { ...dirtyBuffersRef.current };
+            delete nextRef[path];
+            dirtyBuffersRef.current = nextRef;
+            setDirtyBuffers((prev) => {
+              if (prev[path] !== latestContent) return prev;
+              const { [path]: _removed, ...rest } = prev;
+              return rest;
+            });
+          }
+        } finally {
+          cleanup();
+        }
       });
-      if (!res.ok) throw new Error(`Could not save ${path} before ${actionLabel}.`);
-      const saved = (await res.json().catch(() => ({}))) as { etag?: string };
-      if (path === activeFileRef.current) {
-        if (typeof saved.etag === "string") setFileEtag(saved.etag);
-        const latest = dirtyBuffersRef.current[path];
-        if (latest === undefined || latest === content) setFileContent(content);
-      }
     }
-    setDirtyBuffers((prev) => {
-      const next = { ...prev };
-      for (const [path, content] of entries) {
-        if (next[path] === content) delete next[path];
-      }
-      return next;
-    });
   };
 
   const saveDirtyBuffersBeforeSync = () => saveDirtyBuffers("syncing");
@@ -716,6 +898,7 @@ export function App(): React.ReactElement {
   const handleTriggerCompile = async () => {
     if (!activeProject) return;
     const token = csrfToken || localStorage.getItem("lemma_csrf_token") || "";
+    setSyncNotice(null);
     setCompileStatus("compiling");
     try {
       await saveDirtyBuffers("compiling");
@@ -736,14 +919,19 @@ export function App(): React.ReactElement {
       // Every build is served at the same path; a fresh query makes PdfPreview reload it.
       setPdfUrl(data.pdf_url ? `${data.pdf_url}?v=${Date.now()}` : null);
       setDiagnostics(data.diagnostics || []);
-    } catch {
+    } catch (err) {
       setCompileStatus("failed");
+      if (err instanceof Error && err.message) {
+        setSyncNotice(err.message);
+      }
     }
   };
 
   const reloadAfterGithubPull = async (pulledProjectId: string) => {
     if (activeProjectIdRef.current !== pulledProjectId) return;
     setManualHunks([]);
+    agentRun.clearProjectHunks?.(pulledProjectId);
+    clearProjectEtags(pulledProjectId);
     setEditedSinceCompile(true);
     const timeout = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
       ? AbortSignal.timeout(30000)
@@ -775,15 +963,18 @@ export function App(): React.ReactElement {
         ? openFile
         : (rootExists && pulledRoot) || newFiles[0]?.path || "main.tex";
       if (!fileStillExists) setActiveFile(targetFile);
-      const fileRes = await fetch(`/api/projects/${pulledProjectId}/files/${targetFile}`, { signal: timeout });
+      const fileRes = await fetch(encodeProjectFileUrl(pulledProjectId, targetFile), { signal: timeout });
       if (!fileRes.ok) throw new Error("File not found");
       const fileData = (await fileRes.json()) as { content?: string; etag?: string; is_binary?: boolean };
       if (!stillHere()) return;
       const binary = isBinaryFilePath(targetFile, fileData.is_binary);
+      const loadedEtag = fileData.etag !== undefined ? fileData.etag : null;
+      recordKnownFileSave(pulledProjectId, targetFile, loadedEtag);
       setDirtyBuffers({});
+      dirtyBuffersRef.current = {};
       setFileIsBinary(binary);
       setFileContent(binary ? "" : fileData.content !== undefined ? fileData.content : "");
-      setFileEtag(fileData.etag !== undefined ? fileData.etag : null);
+      setFileEtag(loadedEtag);
       setFileContentPath(targetFile);
       setEditorReloadKey((key) => key + 1);
       setGithubReloadBlocked(false);
@@ -791,6 +982,7 @@ export function App(): React.ReactElement {
     } catch {
       if (!stillHere()) return;
       setDirtyBuffers({});
+      dirtyBuffersRef.current = {};
       setFileContentPath(null);
       setGithubReloadBlocked(true);
       setFileLoadNonce((nonce) => nonce + 1);
@@ -1163,6 +1355,8 @@ export function App(): React.ReactElement {
       onDuplicated={(project) => setProjects((prev) => [project, ...prev])}
       onDeleted={(projectId) => {
         setProjects((prev) => prev.filter((p) => p.project_id !== projectId));
+        agentRun.clearProjectHunks?.(projectId);
+        clearProjectEtags(projectId);
         if (activeProject?.project_id === projectId) {
           setActiveProject(null);
           setFiles([]);
@@ -1240,11 +1434,20 @@ export function App(): React.ReactElement {
         onClose={() => setWorkspaceMode("editor")}
         onRestoreCompleted={() => {
           setDirtyBuffers({});
+          dirtyBuffersRef.current = {};
           if (activeProject) {
+            const restoredProjectId = activeProject.project_id;
             setManualHunks([]);
-            fetch(`/api/projects/${activeProject.project_id}/files`)
-              .then((res) => res.json())
+            agentRun.clearProjectHunks?.(restoredProjectId);
+            clearProjectEtags(restoredProjectId);
+            const listTimeout = createFetchTimeout(15000);
+            fetch(`/api/projects/${restoredProjectId}/files`, ...(listTimeout.signal ? [{ signal: listTimeout.signal }] : []))
+              .then((res) => {
+                if (!res.ok) throw new Error("File list failed");
+                return res.json();
+              })
               .then((data: { files?: FileItem[] }) => {
+                if (activeProjectIdRef.current !== restoredProjectId) return;
                 const newFiles = data.files || [];
                 setFiles(newFiles);
                 const fileStillExists = newFiles.some((f) => f.path === activeFile);
@@ -1252,28 +1455,49 @@ export function App(): React.ReactElement {
                 if (!fileStillExists) {
                   setActiveFile(targetFile);
                 }
-                fetch(`/api/projects/${activeProject.project_id}/files/${targetFile}`)
+                const fileTimeout = createFetchTimeout(15000);
+                fetch(
+                  encodeProjectFileUrl(restoredProjectId, targetFile),
+                  ...(fileTimeout.signal ? [{ signal: fileTimeout.signal }] : [])
+                )
                   .then((res) => {
                     if (!res.ok) throw new Error("File not found");
                     return res.json();
                   })
                   .then((fData: { content?: string; etag?: string; is_binary?: boolean }) => {
+                    if (activeProjectIdRef.current !== restoredProjectId) return;
                     const binary = isBinaryFilePath(targetFile, fData.is_binary);
+                    const loadedEtag = fData.etag !== undefined ? fData.etag : null;
+                    recordKnownFileSave(restoredProjectId, targetFile, loadedEtag);
                     setFileIsBinary(binary);
                     setFileContent(binary ? "" : fData.content !== undefined ? fData.content : "");
-                    setFileEtag(fData.etag !== undefined ? fData.etag : null);
+                    setFileEtag(loadedEtag);
                     setFileContentPath(targetFile);
                     setEditorReloadKey((k) => k + 1);
                   })
-                  .catch(() => {
+                  .catch((err) => {
+                    if (activeProjectIdRef.current !== restoredProjectId) return;
+                    console.warn("Failed to reload active file after restore:", err);
+                    setSyncNotice(`Restored snapshot, but could not reload ${targetFile}.`);
                     setFileIsBinary(BINARY_FILE_EXT_RE.test(targetFile));
                     setFileContent("");
                     setFileEtag(null);
                     setFileContentPath(targetFile);
                     setEditorReloadKey((k) => k + 1);
+                  })
+                  .finally(() => {
+                    fileTimeout.cleanup();
                   });
               })
-              .catch(() => {});
+              .catch((err) => {
+                console.warn("Failed to reload files after restore:", err);
+                if (activeProjectIdRef.current === restoredProjectId) {
+                  setSyncNotice("Restored snapshot, but could not refresh file list.");
+                }
+              })
+              .finally(() => {
+                listTimeout.cleanup();
+              });
             handleTriggerCompile();
           }
         }}
@@ -1465,31 +1689,67 @@ export function App(): React.ReactElement {
                   onUploadFile={uploadProjectFile}
                   onCreateFile={async (path) => {
                     if (!activeProject) return "Open a project first.";
-                    if (files.some((f) => f.path === path)) return `${path} already exists.`;
+                    const normalizedPath = normalizeFilePath(path);
+                    if (!normalizedPath) return "Enter a valid file name.";
+                    if (files.some((f) => normalizeFilePath(f.path) === normalizedPath)) {
+                      return `${normalizedPath} already exists.`;
+                    }
                     const projectId = activeProject.project_id;
+                    const putTimeout = createFetchTimeout(15000);
                     try {
-                      const res = await fetch(`/api/projects/${projectId}/files/${path}`, {
+                      const res = await fetch(encodeProjectFileUrl(projectId, normalizedPath), {
                         method: "PUT",
                         headers: {
                           "Content-Type": "application/json",
-                          "X-CSRF-Token": csrfToken || localStorage.getItem("lemma_csrf_token") || "",
+                          "X-CSRF-Token": resolveSharedCsrfToken(csrfToken),
                         },
                         body: JSON.stringify({ content: "" }),
+                        ...(putTimeout.signal ? { signal: putTimeout.signal } : {}),
                       });
+                      putTimeout.cleanup();
                       if (!res.ok) {
                         const data = await res.json().catch(() => null);
-                        return typeof data?.detail === "string" ? data.detail : `Could not create ${path} (HTTP ${res.status}).`;
+                        return typeof data?.detail === "string" ? data.detail : `Could not create ${normalizedPath} (HTTP ${res.status}).`;
                       }
-                      const listRes = await fetch(`/api/projects/${projectId}/files`);
-                      const data = (await listRes.json()) as { files?: FileItem[]; folders?: string[] };
-                      if (activeProjectIdRef.current === projectId) {
-                        setFiles(data.files || []);
-                        setFolders(data.folders || []);
-                        setActiveFile(path);
+                      const applyCreatedFallback = () => {
+                        if (activeProjectIdRef.current !== projectId) return;
+                        const fileName = normalizedPath.split("/").pop() || normalizedPath;
+                        setFiles((prev) =>
+                          prev.some((f) => normalizeFilePath(f.path) === normalizedPath)
+                            ? prev
+                            : [...prev, { path: normalizedPath, name: fileName, is_dir: false, size_bytes: 0 }]
+                        );
+                        setActiveFile(normalizedPath);
+                        setSyncNotice("File created, but the project file list could not be refreshed.");
+                      };
+                      const listTimeout = createFetchTimeout(15000);
+                      try {
+                        const listRes = await fetch(
+                          `/api/projects/${projectId}/files`,
+                          ...(listTimeout.signal ? [{ signal: listTimeout.signal }] : [])
+                        );
+                        if (listRes.ok) {
+                          const data = (await listRes.json()) as { files?: FileItem[]; folders?: string[] };
+                          if (activeProjectIdRef.current === projectId) {
+                            setFiles(data.files || []);
+                            setFolders(data.folders || []);
+                            setActiveFile(normalizedPath);
+                          }
+                        } else {
+                          applyCreatedFallback();
+                        }
+                      } catch {
+                        applyCreatedFallback();
+                      } finally {
+                        listTimeout.cleanup();
                       }
                       return null;
-                    } catch {
-                      return `Could not create ${path}: network error.`;
+                    } catch (err) {
+                      return err instanceof Error && err.name === "AbortError"
+                        ? `Could not create ${normalizedPath}: request timed out.`
+                        : `Could not create ${normalizedPath}: network error.`;
+                    } finally {
+                      putTimeout.cleanup();
                     }
                   }}
                   folders={folders}
@@ -1518,10 +1778,19 @@ export function App(): React.ReactElement {
                   onDeletePath={async (path, isDir) => {
                     if (!activeProject) return "Open a project first.";
                     const projectId = activeProject.project_id;
+                    const { signal, cleanup } = createFetchTimeout(15000);
                     try {
-                      const res = await fetch(`/api/projects/${projectId}/${isDir ? "folders" : "files"}/${path}`, {
+                      const deleteUrl = isDir
+                        ? `/api/projects/${encodeURIComponent(projectId)}/folders/${normalizeFilePath(path)
+                            .split("/")
+                            .filter(Boolean)
+                            .map((seg) => encodeURIComponent(seg))
+                            .join("/")}`
+                        : encodeProjectFileUrl(projectId, path);
+                      const res = await fetch(deleteUrl, {
                         method: "DELETE",
-                        headers: { "X-CSRF-Token": csrfToken || localStorage.getItem("lemma_csrf_token") || "" },
+                        headers: { "X-CSRF-Token": resolveSharedCsrfToken(csrfToken) },
+                        ...(signal ? { signal } : {}),
                       });
                       if (!res.ok) {
                         const data = await res.json().catch(() => null);
@@ -1537,8 +1806,12 @@ export function App(): React.ReactElement {
                       });
                       if (activeFile && removed(activeFile)) setActiveFile(activeProject.root_tex);
                       return null;
-                    } catch {
-                      return `Could not delete ${path}: network error.`;
+                    } catch (err) {
+                      return err instanceof Error && err.name === "AbortError"
+                        ? `Could not delete ${path}: request timed out.`
+                        : `Could not delete ${path}: network error.`;
+                    } finally {
+                      cleanup();
                     }
                   }}
                   onMovePath={async (fromPath, toPath) => {
@@ -1601,14 +1874,46 @@ export function App(): React.ReactElement {
                 />
                 <CandidateSourcesTray
                   projectId={activeProject ? activeProject.project_id : ""}
-                  csrfToken={csrfToken || (typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : "")}
+                  csrfToken={resolveSharedCsrfToken(csrfToken)}
+                  refreshKey={candidatesRefreshKey}
                   onDecisionApplied={() => {
-                    if (activeProject) {
-                      fetch(`/api/projects/${activeProject.project_id}/files`)
-                        .then((res) => res.json())
-                        .then((data: { files?: FileItem[] }) => setFiles(data.files || []))
-                        .catch(() => {});
+                    const targetProjectId = activeProject?.project_id;
+                    if (!targetProjectId) return;
+                    if (
+                      normalizeFilePath(activeFileRef.current) !== "references.bib" ||
+                      dirtyBuffersRef.current["references.bib"] === undefined
+                    ) {
+                      setFileLoadNonce((n) => n + 1);
+                      if (
+                        normalizeFilePath(activeFileRef.current) === "references.bib" &&
+                        dirtyBuffersRef.current["references.bib"] === undefined
+                      ) {
+                        setEditorReloadKey((k) => k + 1);
+                      }
                     }
+                    const { signal, cleanup } = createFetchTimeout(15000);
+                    fetch(
+                      `/api/projects/${encodeURIComponent(targetProjectId)}/files`,
+                      ...(signal ? [{ signal }] : [])
+                    )
+                      .then((res) => {
+                        if (!res.ok) throw new Error(`File list refresh failed (${res.status})`);
+                        return res.json();
+                      })
+                      .then((data: { files?: FileItem[] }) => {
+                        if (activeProjectIdRef.current === targetProjectId) {
+                          setFiles(data.files || []);
+                        }
+                      })
+                      .catch((err) => {
+                        console.warn("Failed to refresh files after citation decision:", err);
+                        if (activeProjectIdRef.current === targetProjectId) {
+                          setSyncNotice("Bibliography updated, but project file list could not be refreshed.");
+                        }
+                      })
+                      .finally(() => {
+                        cleanup();
+                      });
                   }}
                 />
               </aside>
@@ -1626,76 +1931,115 @@ export function App(): React.ReactElement {
                 {placeView ? (
                   placeView
                 ) : activeProject ? (
-                  (fileIsBinary && fileContentPath === activeFile) || BINARY_FILE_EXT_RE.test(activeFile) ? (
-                    <div className="lemma-latex-editor" data-testid="binary-file-placeholder">
-                      <div className="lemma-editor-toolbar">
-                        <span className="lemma-active-filename">{activeFile}</span>
+                  <>
+                    {otherFileEntries.length > 0 && (
+                      <div
+                        className="lemma-cross-file-hunks-banner"
+                        role="status"
+                        data-testid="cross-file-hunks-banner"
+                      >
+                        <span className="lemma-cross-file-hunks-label">
+                          Pending edits in other files:
+                        </span>
+                        {otherFileEntries.map(([normPath, info]) => (
+                          <button
+                            key={normPath}
+                            type="button"
+                            className="lemma-btn lemma-btn-secondary lemma-btn-xs lemma-cross-file-hunk-chip"
+                            onClick={() => requestJump(info.displayPath, info.line)}
+                          >
+                            {info.displayPath} ({info.count})
+                          </button>
+                        ))}
                       </div>
-                      <div className="lemma-binary-file-preview">
-                        <div className="lemma-binary-file-card">
-                          <h3>No preview available for this file</h3>
-                          <p>
-                            <code>{activeFile}</code> is a binary file and cannot be opened in the text editor.
-                          </p>
+                    )}
+                    {(fileIsBinary && fileContentPath === activeFile) || BINARY_FILE_EXT_RE.test(activeFile) ? (
+                      <div className="lemma-latex-editor" data-testid="binary-file-placeholder">
+                        <div className="lemma-editor-toolbar">
+                          <span className="lemma-active-filename">{activeFile}</span>
+                        </div>
+                        <div className="lemma-binary-file-preview">
+                          <div className="lemma-binary-file-card">
+                            <h3>No preview available for this file</h3>
+                            <p>
+                              <code>{activeFile}</code> is a binary file and cannot be opened in the text editor.
+                            </p>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ) : (
-                  <>
-                    <LatexEditor
-                      projectId={activeProject.project_id}
-                      filePath={activeFile}
-                      initialContent={fileContent}
-                      initialEtag={fileEtag}
-                      contentFilePath={fileContentPath}
-                      draftContent={dirtyBuffers[activeFile]}
-                      reloadKey={editorReloadKey}
-                      cursorLine={cursorLine}
-                      jumpNonce={jumpNonce}
-                      flashOnMount={flashOnMountRef.current}
-                      snapToHeading={jumpSnapToHeading}
-                      diagnostics={diagnostics}
-                      proposedHunks={proposedHunks}
-                      csrfToken={csrfToken || (typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : "")}
-                      onForwardSync={handleForwardSync}
-                      pdfAvailable={Boolean(pdfUrl)}
-                      onDirtyChange={handleDirtyChange}
-                      onEditorContext={setEditorContext}
-                      onSaveSuccess={(newEtag, newContent) => {
-                        setFileEtag(newEtag);
-                        setFileContent(newContent);
-                      }}
-                      readOnly={githubBusy || githubReloadBlocked}
-                      onTriggerCompile={handleTriggerCompile}
-                      onProposeHunk={(hunk) => setManualHunks((prev) => [...prev, hunk])}
-                      onHunkResolved={(hunkId) => {
-                        setManualHunks((prev) => prev.filter((h) => h.hunk_id !== hunkId));
-                        if (activeProject && activeChatId) {
-                          agentRun.resolveChatHunk(activeProject.project_id, activeChatId, hunkId);
+                    ) : (
+                      <LatexEditor
+                        key={activeProject.project_id}
+                        projectId={activeProject.project_id}
+                        filePath={activeFile}
+                        initialContent={fileContent}
+                        initialEtag={fileEtag}
+                        contentFilePath={fileContentPath}
+                        draftContent={dirtyBuffers[activeFile]}
+                        reloadKey={editorReloadKey}
+                        cursorLine={cursorLine}
+                        jumpNonce={jumpNonce}
+                        flashOnMount={flashOnMountRef.current}
+                        snapToHeading={jumpSnapToHeading}
+                        diagnostics={diagnostics}
+                        proposedHunks={proposedHunks}
+                        csrfToken={resolveSharedCsrfToken(csrfToken)}
+                        onForwardSync={handleForwardSync}
+                        pdfAvailable={Boolean(pdfUrl)}
+                        onDirtyChange={handleDirtyChange}
+                        onEditorContext={setEditorContext}
+                        enqueueFileMutation={(targetFilePath, task) =>
+                          enqueueProjectFileMutation(activeProject.project_id, targetFilePath, task)
                         }
-                      }}
-                      onHunkAccepted={handleHunkAccepted}
-                      zoteroSynced={Boolean(activeFile.endsWith(".bib") && activeProject.zotero_collection_key)}
-                      onZoteroSync={
-                        activeFile.endsWith(".bib") && activeProject.zotero_collection_key
-                          ? handleZoteroPull
-                          : undefined
-                      }
-                      onZoteroDisconnect={
-                        activeFile.endsWith(".bib") && activeProject.zotero_collection_key
-                          ? handleZoteroDisconnect
-                          : undefined
-                      }
-                      zoteroSyncBusy={zoteroPullBusy}
-                      bibEntries={bibEntries}
-                      zoteroDisconnectBusy={zoteroDisconnectBusy}
-                      zoteroSyncDisabledReason={
-                        dirtyBuffers[activeFile] !== undefined ? "Save your changes before syncing from Zotero" : null
-                      }
-                      zoteroSyncStatus={zoteroPullStatus}
-                    />
+                        onSaveSuccess={(() => {
+                          const editorProjectId = activeProject.project_id;
+                          const editorFilePath = activeFile;
+                          return (newEtag: string, newContent: string) => {
+                            if (
+                              activeProjectIdRef.current !== editorProjectId ||
+                              activeFileRef.current !== editorFilePath
+                            ) {
+                              return;
+                            }
+                            recordKnownFileSave(editorProjectId, editorFilePath, newEtag);
+                            setFileEtag(newEtag);
+                            setFileContent(newContent);
+                            setFileContentPath(editorFilePath);
+                          };
+                        })()}
+                        readOnly={githubBusy || githubReloadBlocked}
+                        onTriggerCompile={handleTriggerCompile}
+                        onProposeHunk={(hunk) => setManualHunks((prev) => [...prev, hunk])}
+                        onHunkResolved={(hunkId) => {
+                          setManualHunks((prev) => prev.filter((h) => h.hunk_id !== hunkId));
+                          if (agentRun.resolveAnyHunk) {
+                            agentRun.resolveAnyHunk(hunkId);
+                          } else if (activeProject && activeChatId) {
+                            agentRun.resolveChatHunk(activeProject.project_id, activeChatId, hunkId);
+                          }
+                        }}
+                        onHunkAccepted={handleHunkAccepted}
+                        zoteroSynced={Boolean(activeFile.endsWith(".bib") && activeProject.zotero_collection_key)}
+                        onZoteroSync={
+                          activeFile.endsWith(".bib") && activeProject.zotero_collection_key
+                            ? handleZoteroPull
+                            : undefined
+                        }
+                        onZoteroDisconnect={
+                          activeFile.endsWith(".bib") && activeProject.zotero_collection_key
+                            ? handleZoteroDisconnect
+                            : undefined
+                        }
+                        zoteroSyncBusy={zoteroPullBusy}
+                        bibEntries={bibEntries}
+                        zoteroDisconnectBusy={zoteroDisconnectBusy}
+                        zoteroSyncDisabledReason={
+                          dirtyBuffers[activeFile] !== undefined ? "Save your changes before syncing from Zotero" : null
+                        }
+                        zoteroSyncStatus={zoteroPullStatus}
+                      />
+                    )}
                   </>
-                  )
                 ) : (
                   <div className="lemma-empty-workspace-prompt">
                     <div className="lemma-empty-workspace-card">

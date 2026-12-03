@@ -1,7 +1,11 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   acceptProposedHunk,
   applyCitationSelectionAndRemapping,
+  createFetchTimeout,
+  readHttpErrorDetail,
+  resolveCsrfToken,
+  resolveHunkAnchor,
   type AcceptHunkOptions,
   type AcceptHunkResult,
 } from "./DiffExtension";
@@ -38,6 +42,7 @@ export interface CandidateSourcesTrayProps {
   initialCandidates?: CandidateSourceItem[];
   csrfToken?: string;
   fetchImpl?: typeof fetch;
+  refreshKey?: number | string;
   onDecisionApplied?: (result: CandidateDecisionResult) => void;
 }
 
@@ -65,52 +70,101 @@ export async function acceptHunkWithCitationDecision(
     projectId,
     acceptedCiteKeys,
     rejectedCiteKeys,
-    csrfToken = "",
+    csrfToken,
     fetchImpl = globalThis.fetch,
   } = options;
 
+  if (options.hunk.unknown_cite_keys.length > 0 && !options.allowUnknownCitations) {
+    return {
+      accepted: false,
+      reanchored: false,
+      blockedReason: `Blocked due to unknown citation key(s): ${options.hunk.unknown_cite_keys.join(", ")}`,
+    };
+  }
+
+  // Pre-check anchoring before mutating bibliography or Zotero state.
+  const preAnchor = resolveHunkAnchor(
+    options.view.state.doc.toString(),
+    options.hunk
+  );
+  if (!preAnchor.found) {
+    return {
+      accepted: false,
+      reanchored: false,
+      conflict: true,
+      blockedReason:
+        "Original text was modified in the buffer; cannot anchor diff hunk safely.",
+    };
+  }
+
   let decision: CandidateDecisionResult | undefined;
   let mergedRemapping: Record<string, string> = { ...(options.keyRemapping || {}) };
+  const activeCsrf = resolveCsrfToken(csrfToken);
 
   if (projectId && typeof fetchImpl === "function") {
-    const resp = await fetchImpl(
-      `/api/projects/${projectId}/candidates/decision`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken,
-        },
-        body: JSON.stringify({
-          accepted_cite_keys: acceptedCiteKeys,
-          rejected_cite_keys: rejectedCiteKeys,
-        }),
+    const { signal, cleanup } = createFetchTimeout(30000);
+    try {
+      const resp = await fetchImpl(
+        `/api/projects/${encodeURIComponent(projectId)}/candidates/decision`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": activeCsrf,
+          },
+          body: JSON.stringify({
+            accepted_cite_keys: acceptedCiteKeys,
+            rejected_cite_keys: rejectedCiteKeys,
+          }),
+          ...(signal ? { signal } : {}),
+        }
+      );
+      if (!resp.ok) {
+        const errorDetail = await readHttpErrorDetail(resp, "Citation decision failed");
+        return {
+          accepted: false,
+          reanchored: preAnchor.reanchored,
+          conflict: resp.status === 409,
+          blockedReason: errorDetail,
+        };
       }
-    );
-    if (!resp.ok) {
-      let errorDetail = `Citation decision failed (HTTP ${resp.status})`;
-      try {
-        const errData = await resp.json();
-        if (errData && errData.detail) errorDetail = errData.detail;
-      } catch {}
+      decision = (await resp.json()) as CandidateDecisionResult;
+      if (decision && decision.key_remapping) {
+        mergedRemapping = { ...mergedRemapping, ...decision.key_remapping };
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out updating citation decision."
+          : err instanceof Error
+            ? err.message
+            : "Network error updating citation decision.";
+      console.warn("acceptHunkWithCitationDecision decision request failed:", err);
       return {
         accepted: false,
-        reanchored: false,
-        conflict: resp.status === 409,
-        blockedReason: errorDetail,
+        reanchored: preAnchor.reanchored,
+        blockedReason: msg,
       };
-    }
-    decision = (await resp.json()) as CandidateDecisionResult;
-    if (decision && decision.key_remapping) {
-      mergedRemapping = { ...mergedRemapping, ...decision.key_remapping };
+    } finally {
+      cleanup();
     }
   }
 
   const hunkResult = await acceptProposedHunk({
     ...options,
+    csrfToken: activeCsrf,
     rejectedCiteKeys,
     keyRemapping: mergedRemapping,
   });
+
+  if (decision && !hunkResult.accepted) {
+    const baseReason = hunkResult.blockedReason || "Manuscript edit could not be saved.";
+    return {
+      ...hunkResult,
+      blockedReason: `${baseReason} Note: bibliography citations were updated, but the manuscript file edit was not saved.`,
+      decision,
+    };
+  }
 
   return {
     ...hunkResult,
@@ -123,6 +177,7 @@ export function CandidateSourcesTray({
   initialCandidates = [],
   csrfToken = "",
   fetchImpl = globalThis.fetch,
+  refreshKey,
   onDecisionApplied,
 }: CandidateSourcesTrayProps) {
   const [candidates, setCandidates] =
@@ -130,38 +185,79 @@ export function CandidateSourcesTray({
   const [expanded, setExpanded] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-  const [pendingUploadCand, setPendingUploadCand] =
-    useState<CandidateSourceItem | null>(null);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (initialCandidates.length > 0) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setCandidates(initialCandidates);
+    setExpanded(false);
+    setErrorMessage(null);
+    setStatusMessage(null);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (initialCandidates.length > 0 && !refreshKey) {
       setCandidates(initialCandidates);
       return;
     }
     if (!projectId || projectId === "default" || typeof fetchImpl !== "function") {
+      setCandidates(initialCandidates);
       return;
     }
     let active = true;
-    fetchImpl(`/api/projects/${projectId}/candidates`)
-      .then((res) => (res && res.ok ? res.json() : { candidates: [] }))
-      .then((data: { candidates?: CandidateSourceItem[] }) => {
-        if (!active) return;
-        if (Array.isArray(data.candidates)) {
-          setCandidates(data.candidates);
+    const fetchAbort = new AbortController();
+    const { signal, cleanup } = createFetchTimeout(15000, fetchAbort.signal);
+    const loadCandidates = async () => {
+      try {
+        const res = await fetchImpl(
+          `/api/projects/${encodeURIComponent(projectId)}/candidates`,
+          ...(signal ? [{ signal }] : [])
+        );
+        if (!active || !mountedRef.current) return;
+        if (!res || !res.ok) {
+          const detail = res
+            ? await readHttpErrorDetail(res, "Failed to load candidates")
+            : "Failed to load candidates";
+          if (!active || !mountedRef.current) return;
+          setCandidates([]);
+          setErrorMessage(detail);
+          return;
         }
-      })
-      .catch((err) => {
-        if (!active) return;
+        const data = (await res.json()) as { candidates?: CandidateSourceItem[] };
+        if (!active || !mountedRef.current) return;
+        setCandidates(Array.isArray(data?.candidates) ? data.candidates : []);
+        setErrorMessage(null);
+      } catch (err) {
+        if (!active || !mountedRef.current || fetchAbort.signal.aborted) return;
+        setCandidates([]);
+        if (err instanceof Error && err.name === "AbortError") {
+          setErrorMessage("Timed out loading candidate sources.");
+          return;
+        }
         setErrorMessage(err instanceof Error ? err.message : "Failed to load candidates");
-      });
+      } finally {
+        cleanup();
+      }
+    };
+    void loadCandidates();
     return () => {
       active = false;
+      fetchAbort.abort();
+      cleanup();
     };
-  }, [projectId]);
+  }, [projectId, refreshKey]);
 
   const handleUploadPdf = async (candidate: CandidateSourceItem, file?: File) => {
-    if (!projectId || projectId === "default" || typeof fetchImpl !== "function") return;
+    const targetProjectId = projectId;
+    if (!targetProjectId || targetProjectId === "default" || typeof fetchImpl !== "function") return;
     setErrorMessage(null);
     let bodyPayload: BodyInit | undefined;
     if (typeof FormData !== "undefined") {
@@ -178,27 +274,29 @@ export function CandidateSourcesTray({
       bodyPayload = formData;
     }
 
+    const activeCsrf = resolveCsrfToken(csrfToken);
+    const { signal, cleanup } = createFetchTimeout(30000);
     try {
       const resp = await fetchImpl(
-        `/api/projects/${projectId}/candidates/${candidate.candidate_id}/upload-pdf`,
+        `/api/projects/${encodeURIComponent(targetProjectId)}/candidates/${encodeURIComponent(candidate.candidate_id)}/upload-pdf`,
         {
           method: "POST",
           headers: {
-            "X-CSRF-Token": csrfToken,
+            "X-CSRF-Token": activeCsrf,
           },
           body: bodyPayload,
+          ...(signal ? { signal } : {}),
         }
       );
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
       if (!resp.ok) {
-        let errTxt = `PDF upload failed (HTTP ${resp.status})`;
-        try {
-          const errJson = await resp.json();
-          if (errJson && errJson.detail) errTxt = errJson.detail;
-        } catch {}
+        const errTxt = await readHttpErrorDetail(resp, "PDF upload failed");
+        if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
         setErrorMessage(errTxt);
         return;
       }
       const data = await resp.json();
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
       if (data && data.candidate) {
         const updated = data.candidate as CandidateSourceItem;
         setCandidates((prev) =>
@@ -211,17 +309,17 @@ export function CandidateSourcesTray({
         );
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Network error uploading PDF");
-    }
-  };
-
-  const onFileInputChanged = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files && e.target.files[0];
-    if (file && pendingUploadCand) {
-      handleUploadPdf(pendingUploadCand, file);
-    }
-    if (e.target) {
-      e.target.value = "";
+      console.warn("handleUploadPdf failed:", err);
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
+      setErrorMessage(
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out uploading PDF."
+          : err instanceof Error
+            ? err.message
+            : "Network error uploading PDF"
+      );
+    } finally {
+      cleanup();
     }
   };
 
@@ -229,33 +327,36 @@ export function CandidateSourcesTray({
     acceptedCiteKeys: string[],
     rejectedCiteKeys: string[]
   ) => {
-    if (typeof fetchImpl !== "function") return;
+    const targetProjectId = projectId;
+    if (!targetProjectId || typeof fetchImpl !== "function") return;
     setErrorMessage(null);
+    const activeCsrf = resolveCsrfToken(csrfToken);
+    const { signal, cleanup } = createFetchTimeout(30000);
     try {
       const resp = await fetchImpl(
-        `/api/projects/${projectId}/candidates/decision`,
+        `/api/projects/${encodeURIComponent(targetProjectId)}/candidates/decision`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-CSRF-Token": csrfToken,
+            "X-CSRF-Token": activeCsrf,
           },
           body: JSON.stringify({
             accepted_cite_keys: acceptedCiteKeys,
             rejected_cite_keys: rejectedCiteKeys,
           }),
+          ...(signal ? { signal } : {}),
         }
       );
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
       if (!resp.ok) {
-        let errTxt = `Decision failed (HTTP ${resp.status})`;
-        try {
-          const errJson = await resp.json();
-          if (errJson && errJson.detail) errTxt = errJson.detail;
-        } catch {}
+        const errTxt = await readHttpErrorDetail(resp, "Decision failed");
+        if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
         setErrorMessage(errTxt);
         return;
       }
       const decision = (await resp.json()) as CandidateDecisionResult;
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
       const removedKeys = new Set([
         ...acceptedCiteKeys,
         ...rejectedCiteKeys,
@@ -288,7 +389,17 @@ export function CandidateSourcesTray({
         onDecisionApplied(decision);
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Network error updating citation decision");
+      console.warn("handleDecision failed:", err);
+      if (!mountedRef.current || projectIdRef.current !== targetProjectId) return;
+      setErrorMessage(
+        err instanceof Error && err.name === "AbortError"
+          ? "Timed out updating citation decision."
+          : err instanceof Error
+            ? err.message
+            : "Network error updating citation decision"
+      );
+    } finally {
+      cleanup();
     }
   };
 
@@ -350,8 +461,6 @@ export function CandidateSourcesTray({
 
       <input
         type="file"
-        ref={fileInputRef}
-        onChange={onFileInputChanged}
         accept="application/pdf"
         hidden
       />

@@ -1,5 +1,13 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type IntegrityAssessmentItem, type ProposedHunkItem } from "./DiffExtension";
+import {
+  type IntegrityAssessmentItem,
+  type ProposedHunkItem,
+  createFetchTimeout,
+  normalizeLineEndings,
+  readHttpErrorDetail,
+  recordBoundedId,
+  resolveCsrfToken,
+} from "./DiffExtension";
 import { ModelSelect } from "./ModelSelect";
 import { useEnabledModels } from "../context/EnabledModelsContext";
 import { ChatBubble } from "./ChatBubble";
@@ -30,6 +38,7 @@ export interface ChatMessageItem {
   profileId?: string;
   error?: boolean;
   context?: ChatContextEntry[];
+  hunks?: ProposedHunkItem[];
 }
 
 const MAX_REFERENCES = 8;
@@ -37,7 +46,7 @@ const PICKER_LIMIT = 8;
 // "@" at the start or after whitespace, up to the caret.
 const AT_QUERY_RE = /(^|\s)@([^\s@]*)$/;
 
-type ReplyPart =
+export type ReplyPart =
   | { type: "text"; text: string }
   | { type: "code"; text: string }
   | { type: "edit"; search: string; replace: string }
@@ -51,11 +60,14 @@ const FENCE_AROUND_EDITS_RE = new RegExp(
   "gim"
 );
 const REPLY_BLOCK_RE = new RegExp(EDIT_BLOCK_SRC + "|```[\\w+-]*[ \\t]*\\n([\\s\\S]*?)```", "gim");
-const INCOMPLETE_EDIT_RE = /(?:^|\n)(?:```[\w+-]*[ \t]*\n)?[ \t]*<{3,}[ \t]*SEARCH\b[\s\S]*$/i;
+const INCOMPLETE_EDIT_RE = new RegExp(
+  "(?:^|\\n)(?:```[\\w+-]*[ \\t]*\\n)?[ \\t]*<{3,}[ \\t]*SEARCH\\b[\\s\\S]*$",
+  "i"
+);
 const STRAY_REPLACE_RE = /^[ \t]*>{3,}[ \t]*REPLACE\b[^\n]*$/gim;
 
-function splitAssistantReply(raw: string): ReplyPart[] {
-  const content = raw.replace(FENCE_AROUND_EDITS_RE, "$1");
+export function splitAssistantReply(raw: string): ReplyPart[] {
+  const content = normalizeLineEndings(raw).replace(FENCE_AROUND_EDITS_RE, "$1");
   const parts: ReplyPart[] = [];
   const pushText = (text: string) => {
     const incMatch = INCOMPLETE_EDIT_RE.exec(text);
@@ -85,47 +97,218 @@ function splitAssistantReply(raw: string): ReplyPart[] {
 }
 
 function lineCount(text: string): number {
-  return text ? text.split("\n").length : 0;
+  const norm = normalizeLineEndings(text);
+  return norm ? norm.split("\n").length : 0;
 }
 
-function AssistantReply({ content }: { content: string }): React.ReactElement {
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function segmentsAppearInOrder(haystack: string, patternWithEllipsis: string): boolean {
+  const parts = patternWithEllipsis
+    .split(/\.\.\./)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  let pos = 0;
+  for (const seg of parts) {
+    const idx = haystack.indexOf(seg, pos);
+    if (idx === -1) return false;
+    pos = idx + seg.length;
+  }
+  return true;
+}
+
+function isExactHunkMatch(
+  part: { search: string; replace: string },
+  hunk: ProposedHunkItem
+): boolean {
+  const normSearch = normalizeLineEndings(part.search).trim();
+  const normReplace = normalizeLineEndings(part.replace).trim();
+  const hOrig = normalizeLineEndings(hunk.original_text).trim();
+  const hRepl = normalizeLineEndings(hunk.replacement_text).trim();
+  return hOrig === normSearch && hRepl === normReplace;
+}
+
+function isFuzzyHunkMatch(
+  part: { search: string; replace: string },
+  hunk: ProposedHunkItem
+): boolean {
+  const normSearch = normalizeLineEndings(part.search).trim();
+  const normReplace = normalizeLineEndings(part.replace).trim();
+  const hOrig = normalizeLineEndings(hunk.original_text).trim();
+  const hRepl = normalizeLineEndings(hunk.replacement_text).trim();
+
+  if (
+    collapseWhitespace(hOrig) === collapseWhitespace(normSearch) &&
+    collapseWhitespace(hRepl) === collapseWhitespace(normReplace)
+  ) {
+    return true;
+  }
+  if (normReplace !== "" && (hRepl === normReplace || collapseWhitespace(hRepl) === collapseWhitespace(normReplace))) {
+    return true;
+  }
+  if (
+    /\.\.\./.test(normSearch) &&
+    segmentsAppearInOrder(hOrig, normSearch) &&
+    (hRepl === normReplace || (/\.\.\./.test(normReplace) && segmentsAppearInOrder(hRepl, normReplace)))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function matchEditToHunk(
+  part: { search: string; replace: string },
+  hunks: ProposedHunkItem[],
+  usedIndices: Set<number>
+): ProposedHunkItem | null {
+  for (let i = 0; i < hunks.length; i++) {
+    if (usedIndices.has(i)) continue;
+    if (isExactHunkMatch(part, hunks[i])) {
+      usedIndices.add(i);
+      return hunks[i];
+    }
+  }
+  for (let i = 0; i < hunks.length; i++) {
+    if (usedIndices.has(i)) continue;
+    if (isFuzzyHunkMatch(part, hunks[i])) {
+      usedIndices.add(i);
+      return hunks[i];
+    }
+  }
+  return null;
+}
+
+function matchEditsToHunks(
+  parts: ReplyPart[],
+  hunks: ProposedHunkItem[]
+): { matchedByPartIdx: Map<number, ProposedHunkItem>; usedHunkIndices: Set<number> } {
+  const matchedByPartIdx = new Map<number, ProposedHunkItem>();
+  const usedHunkIndices = new Set<number>();
+
+  // Pass 1: reserve exact matches first so fuzzy/ellipsis fallback never steals an exact hunk.
+  parts.forEach((part, idx) => {
+    if (part.type !== "edit") return;
+    for (let i = 0; i < hunks.length; i++) {
+      if (usedHunkIndices.has(i)) continue;
+      if (isExactHunkMatch(part, hunks[i])) {
+        usedHunkIndices.add(i);
+        matchedByPartIdx.set(idx, hunks[i]);
+        break;
+      }
+    }
+  });
+
+  // Pass 2: match remaining edits via normalized whitespace, ellipsis, or replacement text.
+  parts.forEach((part, idx) => {
+    if (part.type !== "edit" || matchedByPartIdx.has(idx)) return;
+    for (let i = 0; i < hunks.length; i++) {
+      if (usedHunkIndices.has(i)) continue;
+      if (isFuzzyHunkMatch(part, hunks[i])) {
+        usedHunkIndices.add(i);
+        matchedByPartIdx.set(idx, hunks[i]);
+        break;
+      }
+    }
+  });
+
+  return { matchedByPartIdx, usedHunkIndices };
+}
+
+function renderEditCard(
+  key: React.Key,
+  originalText: string,
+  replacementText: string,
+  applied: boolean,
+  filePath?: string
+): React.ReactElement {
+  return (
+    <details
+      key={key}
+      className={applied ? "lemma-chat-edit-card" : "lemma-chat-edit-card is-skipped"}
+      data-testid="chat-edit-card"
+    >
+      <summary
+        className="lemma-chat-edit-head"
+        aria-label={applied ? "Proposed edit: show new text" : "Skipped edit: show proposed text"}
+      >
+        <span className="lemma-chat-edit-chevron" aria-hidden="true" />
+        <span className="lemma-chat-edit-title">Proposed edit</span>
+        {filePath && <span className="lemma-chat-edit-file">{filePath}</span>}
+        <span className="lemma-chat-edit-stats">
+          <span className="is-removed">−{lineCount(originalText)}</span>
+          <span className="is-added">+{lineCount(replacementText)}</span>
+        </span>
+        <span className={applied ? "lemma-chat-edit-hint" : "lemma-chat-edit-hint is-skipped"}>
+          {applied ? "Review in editor" : "Not applied — could not match file"}
+        </span>
+      </summary>
+      <pre className="lemma-chat-code is-wrapped">
+        <code>{replacementText || "(Delete highlighted lines)"}</code>
+      </pre>
+    </details>
+  );
+}
+
+function AssistantReply({
+  content,
+  hunks,
+}: {
+  content: string;
+  hunks?: ProposedHunkItem[];
+}): React.ReactElement {
+  const parts = splitAssistantReply(content);
+  const { matchedByPartIdx, usedHunkIndices } =
+    hunks !== undefined
+      ? matchEditsToHunks(parts, hunks)
+      : { matchedByPartIdx: new Map<number, ProposedHunkItem>(), usedHunkIndices: new Set<number>() };
+
+  const renderedParts = parts.map((part, idx) => {
+    if (part.type === "code") {
+      return (
+        <pre key={idx} className="lemma-chat-code">
+          <code>{part.text}</code>
+        </pre>
+      );
+    }
+    if (part.type === "edit") {
+      const matched = hunks !== undefined ? matchedByPartIdx.get(idx) ?? null : null;
+      const applied = hunks === undefined || matched !== null;
+      return renderEditCard(
+        idx,
+        part.search,
+        part.replace,
+        applied,
+        matched?.file_path
+      );
+    }
+    if (part.type === "incomplete_edit") {
+      return (
+        <p key={idx} className="lemma-chat-incomplete-edit" data-testid="chat-incomplete-edit">
+          <em>Incomplete edit block was discarded and could not be applied.</em>
+        </p>
+      );
+    }
+    return <SanitizedMarkdown key={idx} content={part.text} />;
+  });
+
+  const extraHunks =
+    hunks?.filter((_, i) => !usedHunkIndices.has(i)) ?? [];
+
   return (
     <div className="lemma-chat-reply">
-      {splitAssistantReply(content).map((part, idx) => {
-        if (part.type === "code") {
-          return (
-            <pre key={idx} className="lemma-chat-code">
-              <code>{part.text}</code>
-            </pre>
-          );
-        }
-        if (part.type === "edit") {
-          return (
-            <details key={idx} className="lemma-chat-edit-card" data-testid="chat-edit-card">
-              <summary className="lemma-chat-edit-head" aria-label="Proposed edit: show new text">
-                <span className="lemma-chat-edit-chevron" aria-hidden="true" />
-                <span className="lemma-chat-edit-title">Proposed edit</span>
-                <span className="lemma-chat-edit-stats">
-                  <span className="is-removed">−{lineCount(part.search)}</span>
-                  <span className="is-added">+{lineCount(part.replace)}</span>
-                </span>
-                <span className="lemma-chat-edit-hint">Review in editor</span>
-              </summary>
-              <pre className="lemma-chat-code is-wrapped">
-                <code>{part.replace}</code>
-              </pre>
-            </details>
-          );
-        }
-        if (part.type === "incomplete_edit") {
-          return (
-            <p key={idx} className="lemma-chat-incomplete-edit" data-testid="chat-incomplete-edit">
-              <em>Incomplete edit block was discarded and could not be applied.</em>
-            </p>
-          );
-        }
-        return <SanitizedMarkdown key={idx} content={part.text} />;
-      })}
+      {renderedParts}
+      {extraHunks.map((h) =>
+        renderEditCard(
+          `hunk-${h.hunk_id}`,
+          h.original_text,
+          h.replacement_text,
+          true,
+          h.file_path
+        )
+      )}
     </div>
   );
 }
@@ -236,6 +419,7 @@ interface StoredChatMessage {
   message_id?: string;
   profile_id?: string | null;
   context?: ChatContextEntry[];
+  hunks?: ProposedHunkItem[];
 }
 
 function mapStoredMessages(stored: StoredChatMessage[]): ChatMessageItem[] {
@@ -256,7 +440,11 @@ function mapStoredMessages(stored: StoredChatMessage[]): ChatMessageItem[] {
         messageId: m.message_id,
       };
     }
-    return { role: "assistant", content: m.content };
+    return {
+      role: "assistant",
+      content: m.content,
+      ...(Array.isArray(m.hunks) ? { hunks: m.hunks } : {}),
+    };
   });
 }
 
@@ -423,10 +611,11 @@ export function FloatingChatBar({
 
   const localAgentRun = useAgentRun({
     disabled: Boolean(agentRunProp),
+    csrfToken,
     onRunFinished: (info) => {
       const snap = activeRunSnapshotRef.current;
       if (snap) {
-        handledFinishedRunsRef.current.add(snap.runId);
+        recordBoundedId(handledFinishedRunsRef.current, snap.runId);
       }
       if (info.hunks && onProposeHunksRef.current) {
         onProposeHunksRef.current(info.hunks);
@@ -446,7 +635,11 @@ export function FloatingChatBar({
           }
         );
         if (info.status === "completed" && info.reply) {
-          merged.push({ role: "assistant", content: info.reply });
+          merged.push({
+            role: "assistant",
+            content: info.reply,
+            ...(Array.isArray(info.hunks) ? { hunks: info.hunks } : {}),
+          });
         } else if (info.status === "failed") {
           const errMsg = info.error || "Agent run failed";
           merged.push({ role: "assistant", content: errMsg, error: true });
@@ -471,6 +664,18 @@ export function FloatingChatBar({
     },
   });
   const agentRun = agentRunProp ?? localAgentRun;
+  const [dismissedRunCheckError, setDismissedRunCheckError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!agentRun.activeRunCheckError) {
+      setDismissedRunCheckError(null);
+    }
+  }, [agentRun.activeRunCheckError]);
+  const visibleRunCheckError =
+    agentRun.activeRunCheckError && agentRun.activeRunCheckError !== dismissedRunCheckError
+      ? agentRun.activeRunCheckError
+      : null;
+  const activeRunRef = useRef<ActiveAgentRun | null>(agentRun.activeRun);
+  activeRunRef.current = agentRun.activeRun;
   if (agentRun.activeRun) {
     activeRunSnapshotRef.current = agentRun.activeRun;
   }
@@ -483,6 +688,7 @@ export function FloatingChatBar({
     if (agentRun.activeRun && agentRun.activeRun.runId === prev.runId) return;
     if (handledFinishedRunsRef.current.has(prev.runId)) return;
     if (prev.projectId !== projectId || prev.chatId !== currentChatRef.current) return;
+    recordBoundedId(handledFinishedRunsRef.current, prev.runId);
 
     const key = chatScopeKey(prev.projectId, prev.chatId);
     const runErr = agentRun.errorByChat[key];
@@ -496,12 +702,28 @@ export function FloatingChatBar({
       });
       if (runErr) {
         merged.push({ role: "assistant", content: runErr, error: true });
+      } else if (finished?.status === "completed" && finished.reply) {
+        merged.push({
+          role: "assistant",
+          content: finished.reply,
+          ...(Array.isArray(finished.hunks) ? { hunks: finished.hunks } : {}),
+        });
+      } else if (finished?.status === "failed") {
+        const errMsg = finished.error || "Agent run failed";
+        merged.push({ role: "assistant", content: errMsg, error: true });
       }
       return merged;
     });
     if (runErr) {
       setErrorMessage(runErr);
       return;
+    }
+    if (finished?.status === "failed") {
+      setErrorMessage(finished.error || "Agent run failed");
+      return;
+    }
+    if (finished?.status === "completed") {
+      setErrorMessage(null);
     }
     if (
       academicIntegrityModeRef.current &&
@@ -519,39 +741,47 @@ export function FloatingChatBar({
       });
     }
 
-    const applyFinishedFallback = () => {
-      if (currentChatRef.current !== prev.chatId) return;
-      if (finished?.status === "completed" && finished.reply) {
-        setMessages((curr) => [...curr, { role: "assistant", content: finished.reply! }]);
-      } else if (finished?.status === "failed") {
-        const errMsg = finished.error || "Agent run failed";
-        setMessages((curr) => [...curr, { role: "assistant", content: errMsg, error: true }]);
-        setErrorMessage(errMsg);
-      }
-    };
-
-    if (typeof fetch !== "function") {
-      applyFinishedFallback();
-      return;
-    }
+    if (finished?.status === "stopped" || typeof fetch !== "function") return;
     let cancelled = false;
     const finishedChatId = prev.chatId;
-    fetch(`/api/projects/${prev.projectId}/chats/${finishedChatId}/messages`)
-      .then((res) => (res.ok ? res.json() : null))
+    const fetchAbort = new AbortController();
+    const { signal, cleanup } = createFetchTimeout(15000, fetchAbort.signal);
+    fetch(
+      `/api/projects/${encodeURIComponent(prev.projectId)}/chats/${encodeURIComponent(finishedChatId)}/messages`,
+      ...(signal ? [{ signal }] : [])
+    )
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await readHttpErrorDetail(res, "Failed to refresh chat messages");
+          throw new Error(detail);
+        }
+        return res.json();
+      })
       .then((data: { messages?: StoredChatMessage[] } | null) => {
-        if (cancelled) return;
-        if (!data || !Array.isArray(data.messages) || data.messages.length === 0) {
-          applyFinishedFallback();
+        if (cancelled || !data || !Array.isArray(data.messages) || data.messages.length === 0) {
           return;
         }
-        if (currentChatRef.current !== finishedChatId) return;
+        if (currentChatRef.current !== finishedChatId || activeRunRef.current !== null) return;
         setMessages(mapStoredMessages(data.messages));
       })
-      .catch(() => {
-        if (!cancelled) applyFinishedFallback();
+      .catch((err) => {
+        if (cancelled || fetchAbort.signal.aborted) return;
+        console.warn("Error refreshing chat messages after run:", err);
+        setErrorMessage(
+          err instanceof Error && err.name === "AbortError"
+            ? "Timed out refreshing chat messages."
+            : err instanceof Error
+              ? err.message
+              : "Failed to refresh chat messages."
+        );
+      })
+      .finally(() => {
+        cleanup();
       });
     return () => {
       cancelled = true;
+      fetchAbort.abort();
+      cleanup();
     };
   }, [agentRun.activeRun, agentRun.errorByChat, agentRun.lastFinishedRun, projectId]);
 
@@ -581,11 +811,22 @@ export function FloatingChatBar({
     setMessages([]);
     setReferences([]);
     setAttachments([]);
-    fetch(`/api/projects/${projectId}/chats/${chatId}/messages`)
-      .then((res) => (res.ok ? res.json() : { messages: [] }))
+    const fetchAbort = new AbortController();
+    const { signal, cleanup } = createFetchTimeout(15000, fetchAbort.signal);
+    fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chatId)}/messages`,
+      ...(signal ? [{ signal }] : [])
+    )
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await readHttpErrorDetail(res, "Failed to load chat messages");
+          throw new Error(detail);
+        }
+        return res.json();
+      })
       .then((data: { messages?: StoredChatMessage[] }) => {
         if (cancelled) return;
-        const stored = data.messages || [];
+        const stored = Array.isArray(data?.messages) ? data.messages : [];
         setMessages(mapStoredMessages(stored));
         // References stay on the chat: reopen it with the ones the last prompt used.
         const lastUser = [...stored].reverse().find((m) => m.role === "user");
@@ -596,9 +837,24 @@ export function FloatingChatBar({
             .map((c) => c.path)
         );
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled || fetchAbort.signal.aborted) return;
+        console.warn("Failed to fetch chat transcript:", err);
+        setErrorMessage(
+          err instanceof Error && err.name === "AbortError"
+            ? "Timed out loading chat transcript."
+            : err instanceof Error
+              ? err.message
+              : "Failed to load chat transcript."
+        );
+      })
+      .finally(() => {
+        cleanup();
+      });
     return () => {
       cancelled = true;
+      fetchAbort.abort();
+      cleanup();
     };
   }, [chatId, projectId]);
 
@@ -653,7 +909,7 @@ export function FloatingChatBar({
   const attachRef = useRef<HTMLDivElement>(null);
 
   const csrfHeader = () => ({
-    "X-CSRF-Token": typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : "",
+    "X-CSRF-Token": resolveCsrfToken(csrfToken),
   });
 
   // Attachments are stored per chat, so a chat needs its id before the first prompt.
@@ -677,26 +933,41 @@ export function FloatingChatBar({
     setRefNotice({ text: `Attaching ${file.name}…`, error: false });
     const form = new FormData();
     form.append("file", file);
+    const { signal, cleanup } = createFetchTimeout(30000);
     try {
-      const res = await fetch(`/api/projects/${projectId}/chats/${chat}/attachments`, {
-        method: "POST",
-        headers: csrfHeader(),
-        body: form,
-      });
-      const data = await res.json().catch(() => null);
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chat)}/attachments`,
+        {
+          method: "POST",
+          headers: csrfHeader(),
+          body: form,
+          ...(signal ? { signal } : {}),
+        }
+      );
       if (!res.ok) {
-        setRefNotice({
-          text: typeof data?.detail === "string" ? data.detail : `Could not attach ${file.name} (HTTP ${res.status}).`,
-          error: true,
-        });
+        const detail = await readHttpErrorDetail(res, `Could not attach ${file.name}`);
+        setRefNotice({ text: detail, error: true });
         return;
       }
+      const data = await res.json().catch((err) => {
+        console.warn("Failed to parse attachment upload JSON:", err);
+        return null;
+      });
       const name = typeof data?.name === "string" ? data.name : file.name;
       if (currentChatRef.current !== chat) return;
       setRefNotice(null);
       setAttachments((prev) => (prev.includes(name) ? prev : [...prev, name]));
-    } catch {
-      setRefNotice({ text: `Could not attach ${file.name}: network error.`, error: true });
+    } catch (err) {
+      console.warn("attachToChat failed:", err);
+      setRefNotice({
+        text:
+          err instanceof Error && err.name === "AbortError"
+            ? `Timed out attaching ${file.name}.`
+            : `Could not attach ${file.name}: network error.`,
+        error: true,
+      });
+    } finally {
+      cleanup();
     }
   };
 
@@ -704,10 +975,29 @@ export function FloatingChatBar({
     const chat = currentChatRef.current;
     setAttachments((prev) => prev.filter((n) => n !== name));
     if (!chat || typeof fetch !== "function") return;
-    void fetch(`/api/projects/${projectId}/chats/${chat}/attachments/${encodeURIComponent(name)}`, {
-      method: "DELETE",
-      headers: csrfHeader(),
-    }).catch(() => {});
+    const { signal, cleanup } = createFetchTimeout(15000);
+    void fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(chat)}/attachments/${encodeURIComponent(name)}`,
+      {
+        method: "DELETE",
+        headers: csrfHeader(),
+        ...(signal ? { signal } : {}),
+      }
+    )
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await readHttpErrorDetail(res, `Could not remove ${name}`);
+          console.warn("removeAttachment failed:", res.status, detail);
+          setRefNotice({ text: detail, error: true });
+        }
+      })
+      .catch((err) => {
+        console.warn("removeAttachment network failure:", err);
+        setRefNotice({ text: `Could not remove ${name}: network error.`, error: true });
+      })
+      .finally(() => {
+        cleanup();
+      });
   };
 
   const addReference = (path: string) => {
@@ -756,13 +1046,21 @@ export function FloatingChatBar({
   const uploadAndReference = async (file: File) => {
     if (!onUploadFile) return;
     setRefNotice({ text: `Uploading ${file.name}…`, error: false });
-    const error = await onUploadFile(file);
-    if (error) {
-      setRefNotice({ text: error, error: true });
-      return;
+    try {
+      const error = await onUploadFile(file);
+      if (error) {
+        setRefNotice({ text: error, error: true });
+        return;
+      }
+      setRefNotice(null);
+      addReference(file.name);
+    } catch (err) {
+      console.warn("uploadAndReference failed:", err);
+      setRefNotice({
+        text: err instanceof Error ? err.message : `Could not upload ${file.name}.`,
+        error: true,
+      });
     }
-    setRefNotice(null);
-    addReference(file.name);
   };
 
   useEffect(() => {
@@ -954,43 +1252,58 @@ export function FloatingChatBar({
     setMessages((prev) => [...prev, { role: "user", content: trimmed }]);
     setPromptText("");
 
-    const result = await agentRun.startRun({
-      projectId,
-      chatId: targetChat,
-      prompt: trimmed,
-      model: selectedModel,
-      profileId: AUTO_PROFILE_ID,
-      activeFile,
-      includeQuarantined,
-      selection: activeSelection
-        ? {
-            text: activeSelection.text,
-            startLine: activeSelection.startLine,
-            endLine: activeSelection.endLine,
-          }
-        : null,
-      cursorLine: typeof cursorLine === "number" ? cursorLine : null,
-      bufferText: typeof bufferText === "string" ? bufferText : null,
-      references: references.length > 0 ? references : undefined,
-      referenceBuffers:
-        references.length > 0
-          ? Object.fromEntries(
-              references.filter((p) => p in dirtyBuffers).map((p) => [p, dirtyBuffers[p]])
-            )
-          : undefined,
-      attachments: attachments.length > 0 ? attachments : undefined,
-    });
+    try {
+      const result = await agentRun.startRun({
+        projectId,
+        chatId: targetChat,
+        prompt: trimmed,
+        model: selectedModel,
+        profileId: AUTO_PROFILE_ID,
+        activeFile,
+        includeQuarantined,
+        selection: activeSelection
+          ? {
+              text: activeSelection.text,
+              startLine: activeSelection.startLine,
+              endLine: activeSelection.endLine,
+            }
+          : null,
+        cursorLine: typeof cursorLine === "number" ? cursorLine : null,
+        bufferText: typeof bufferText === "string" ? bufferText : null,
+        references: references.length > 0 ? references : undefined,
+        referenceBuffers:
+          references.length > 0
+            ? Object.fromEntries(
+                references.filter((p) => p in dirtyBuffers).map((p) => [p, dirtyBuffers[p]])
+              )
+            : undefined,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        ...(csrfToken ? { csrfToken } : {}),
+      });
 
-    if (result.ok) {
-      if (isNewChat) {
-        onChatActivityRef.current?.(targetChat, stillShown());
+      if (result.ok) {
+        if (isNewChat) {
+          onChatActivityRef.current?.(targetChat, stillShown());
+        }
+      } else if (stillShown()) {
+        const errDetail = result.error || "Failed to start agent run";
+        setErrorMessage(errDetail);
+        setMessages((prev) => [...prev, { role: "assistant", content: errDetail, error: true }]);
       }
-    } else if (stillShown()) {
-      const errDetail = result.error || "Failed to start agent run";
-      setErrorMessage(errDetail);
-      setMessages((prev) => [...prev, { role: "assistant", content: errDetail, error: true }]);
+    } catch (err) {
+      if (stillShown()) {
+        const errDetail = err instanceof Error ? err.message : "Failed to start agent run";
+        setErrorMessage(errDetail);
+        setMessages((prev) => [...prev, { role: "assistant", content: errDetail, error: true }]);
+      }
     }
   };
+
+  const errorAlreadyInTranscript = Boolean(
+    errorMessage && displayMessages.some((m) => m.error && m.content === errorMessage)
+  );
+  const showChatErrorBanner = Boolean(errorMessage && !errorAlreadyInTranscript);
+  const displayedError = showChatErrorBanner ? errorMessage : visibleRunCheckError;
 
   return (
     <>
@@ -1108,6 +1421,30 @@ export function FloatingChatBar({
           </div>
         )}
 
+        {displayedError && (
+          <div
+            className="lemma-error-banner lemma-chat-error-banner"
+            role="alert"
+            data-testid="chat-error-banner"
+          >
+            <span>{displayedError}</span>
+            <button
+              type="button"
+              className="lemma-btn lemma-btn-secondary lemma-btn-xs"
+              aria-label="Dismiss error"
+              onClick={() => {
+                if (showChatErrorBanner) {
+                  setErrorMessage(null);
+                } else if (agentRun.activeRunCheckError) {
+                  setDismissedRunCheckError(agentRun.activeRunCheckError);
+                }
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         <div
           className={`lemma-chat-messages${displayMessages.length === 0 && !emptyPanelGrown ? " is-empty" : ""}`}
           data-testid="chat-messages-list"
@@ -1193,7 +1530,7 @@ export function FloatingChatBar({
                     {msg.content}
                   </p>
                 ) : (
-                  <AssistantReply content={msg.content} />
+                  <AssistantReply content={msg.content} hunks={msg.hunks} />
                 )}
               </div>
             );
@@ -1297,44 +1634,51 @@ export function FloatingChatBar({
                   disabled={loggingDisclosure}
                   onClick={async () => {
                     setLoggingDisclosure(true);
+                    const { signal, cleanup } = createFetchTimeout(15000);
                     try {
-                      const csrf =
-                        csrfToken ||
-                        (typeof localStorage !== "undefined"
-                          ? localStorage.getItem("lemma_csrf_token") || ""
-                          : "");
+                      const csrf = resolveCsrfToken(csrfToken);
                       const mInfo = models.find((m) => m.id === pendingDisclosure.modelId);
-                      const res = await fetch(`/api/projects/${projectId}/integrity/log`, {
-                        method: "POST",
-                        headers: {
-                          "Content-Type": "application/json",
-                          "X-CSRF-Token": csrf,
-                        },
-                        body: JSON.stringify({
-                          source_surface: "chat",
-                          provider: mInfo?.provider || "openrouter",
-                          model_id: pendingDisclosure.modelId,
-                          model_display_name: mInfo?.name || pendingDisclosure.modelId,
-                          tier: pendingDisclosure.assessment.tier,
-                          category: pendingDisclosure.assessment.category,
-                          purpose: pendingDisclosure.assessment.suggested_purpose,
-                          affected_files: activeFile ? [activeFile] : [],
-                          prompt_summary: pendingDisclosure.promptSummary.slice(0, 300),
-                          action_summary: (pendingDisclosure.assessment.reasons ?? []).join(" "),
-                          outcome: "logged_from_chat",
-                          chat_id: pendingDisclosure.chatId,
-                          flags: pendingDisclosure.assessment.flags,
-                        }),
-                      });
+                      const res = await fetch(
+                        `/api/projects/${encodeURIComponent(projectId)}/integrity/log`,
+                        {
+                          method: "POST",
+                          headers: {
+                            "Content-Type": "application/json",
+                            "X-CSRF-Token": csrf,
+                          },
+                          body: JSON.stringify({
+                            source_surface: "chat",
+                            provider: mInfo?.provider || "openrouter",
+                            model_id: pendingDisclosure.modelId,
+                            model_display_name: mInfo?.name || pendingDisclosure.modelId,
+                            tier: pendingDisclosure.assessment.tier,
+                            category: pendingDisclosure.assessment.category,
+                            purpose: pendingDisclosure.assessment.suggested_purpose,
+                            affected_files: activeFile ? [activeFile] : [],
+                            prompt_summary: pendingDisclosure.promptSummary.slice(0, 300),
+                            action_summary: (pendingDisclosure.assessment.reasons ?? []).join(" "),
+                            outcome: "logged_from_chat",
+                            chat_id: pendingDisclosure.chatId,
+                            flags: pendingDisclosure.assessment.flags,
+                          }),
+                          ...(signal ? { signal } : {}),
+                        }
+                      );
                       if (!res.ok) {
-                        setErrorMessage("Could not log AI usage to appendix.");
+                        const detail = await readHttpErrorDetail(
+                          res,
+                          "Could not log AI usage to appendix"
+                        );
+                        setErrorMessage(detail);
                         return;
                       }
                       setDisclosureLoggedNotice(true);
                       onIntegrityLogUpdated?.();
-                    } catch {
+                    } catch (err) {
+                      console.warn("Failed to log AI integrity disclosure:", err);
                       setErrorMessage("Could not log AI usage to appendix.");
                     } finally {
+                      cleanup();
                       setLoggingDisclosure(false);
                     }
                   }}
@@ -1595,7 +1939,14 @@ export function FloatingChatBar({
             aria-label="Stop run"
             title="Stop generating"
             className="lemma-btn lemma-btn-small lemma-chat-stop"
-            onClick={() => void agentRun.stopRun()}
+            onClick={() =>
+              void agentRun.stopRun().catch((err) => {
+                console.warn("stopRun failed:", err);
+                setErrorMessage(
+                  err instanceof Error ? err.message : "Failed to stop agent run."
+                );
+              })
+            }
           >
             <svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true">
               <rect width="8" height="8" rx="1.5" />

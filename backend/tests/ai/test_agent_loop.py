@@ -263,3 +263,68 @@ def test_parse_agent_step_decision_find_papers_and_web_search_use_fixed_status()
         active_file="",
     )
     assert empty.action == "answer"
+
+
+def test_parse_agent_step_coerces_string_ints_and_skips_latex_braces() -> None:
+    raw = (
+        "Looking at \\section{Methods} and $\\frac{a}{b}$ before emitting JSON:\n"
+        '{"status": "Reading methods lines", "action": "read", '
+        '"path": "sections/methods.tex", "start_line": "120", '
+        '"end_line": "180", "pages": ["2", "4"]}'
+    )
+    decision = parse_agent_step_decision(
+        raw,
+        is_initial=True,
+        active_file="main.tex",
+    )
+    assert decision.action == "read"
+    assert decision.path == "sections/methods.tex"
+    assert decision.start_line == 120
+    assert decision.end_line == 180
+    assert decision.pages == [2, 4]
+
+
+def test_parse_agent_step_rejects_non_positive_or_inverted_bounds() -> None:
+    inverted = parse_agent_step_decision(
+        json.dumps(
+            {
+                "status": "Checking lines",
+                "action": "read",
+                "path": "main.tex",
+                "start_line": "80",
+                "end_line": "0",
+                "pages": [0, -1, True],
+            }
+        ),
+        is_initial=False,
+        active_file="main.tex",
+    )
+    assert inverted.action == "read"
+    assert inverted.start_line == 80
+    assert inverted.end_line is None
+    assert inverted.pages is None
+
+    invalid = parse_agent_step_decision(
+        "I checked \\frac{1}{2} without any valid JSON",
+        is_initial=False,
+        active_file="main.tex",
+    )
+    assert invalid.action == "answer"
+
+
+def test_parse_agent_step_prefers_action_dict_rejects_unicode_digits_and_accepts_scalar_pages() -> None:
+    # Later dict with "action" wins over earlier dict that only has "status".
+    raw = (
+        'Note: {"status": "intermediate"} '
+        '{"status": "Reading page 3", "action": "read", "path": "paper.pdf", '
+        '"start_line": "²", "pages": 3}'
+    )
+    decision = parse_agent_step_decision(raw, is_initial=True, active_file="main.tex")
+    assert decision.action == "read"
+    assert decision.path == "paper.pdf"
+    assert decision.start_line is None
+    assert decision.pages == [3]
+
+    # Scalar string page is also accepted.
+    raw_str_page = '{"status": "Reading", "action": "read", "path": "paper.pdf", "pages": "5"}'
+    assert parse_agent_step_decision(raw_str_page, is_initial=False, active_file="main.tex").pages == [5]

@@ -4,6 +4,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import {
   SelectionQuickActionBar,
   ToolsMenuModal,
+  VisualToLatexModal,
   ExportModal,
 } from "../components/ToolsMenuAndToolbar";
 import { EnabledModelsContext, type EnabledModelInfo } from "../context/EnabledModelsContext";
@@ -240,5 +241,243 @@ describe("ToolsMenuAndToolbar", () => {
     fireEvent.click(screen.getByRole("button", { name: /tighten/i }));
     await new Promise((r) => setTimeout(r, 30));
     expect(fetchMock).toHaveBeenCalledTimes(0);
+  });
+
+  it("quick action forwards editor_etag when supplied", async () => {
+    const fetchMock = mockQuickActionFetch();
+    render(
+      withModels(
+        [makeModel("a/model")],
+        <SelectionQuickActionBar
+          projectId="proj_test"
+          filePath="main.tex"
+          selectedText="Wordy text."
+          startLine={1}
+          endLine={2}
+          csrfToken="csrf_123"
+          editorEtag="etag-live-99"
+        />
+      )
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /tighten/i }));
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).editor_etag).toBe("etag-live-99");
+  });
+
+  it("visual-to-latex CSV tags hunk as quick_action local without model_id", async () => {
+    const onHunkProposed = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          latex_code: "\\begin{tabular}{ll}\nA & B \\\\\n\\end{tabular}",
+          target_format: "booktabs",
+          is_safe: true,
+          lint_warnings: [],
+          hunk: {
+            hunk_id: "hunk_csv_meta",
+            file_path: "main.tex",
+            base_etag: "e1",
+            start_line: 1,
+            end_line: 1,
+            original_text: "",
+            replacement_text: "\\begin{tabular}{ll}\nA & B \\\\\n\\end{tabular}",
+            cite_keys: [],
+            unknown_cite_keys: [],
+            overlap_warnings: [],
+            claim_evidence: [],
+            injection_warning: false,
+          },
+        }),
+    });
+    global.fetch = fetchMock;
+
+    render(
+      <VisualToLatexModal
+        projectId="proj_test"
+        csrfToken="csrf_123"
+        isOpen={true}
+        onClose={vi.fn()}
+        onHunkProposed={onHunkProposed}
+      />
+    );
+
+    fireEvent.change(screen.getByRole("textbox", { name: /csv data/i }), {
+      target: { value: "A,B\n1,2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /convert to latex/i }));
+
+    await waitFor(() => {
+      expect(onHunkProposed).toHaveBeenCalledTimes(1);
+    });
+    const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(sentBody.model).toBeUndefined();
+    const proposed = onHunkProposed.mock.calls[0][0];
+    expect(proposed.source_surface).toBe("quick_action");
+    expect(proposed.model_id).toBe("");
+    expect(proposed.model_display_name).toBe("");
+    expect(proposed.provider).toBe("local");
+  });
+
+  it("visual-to-latex image tab sends selected vision model and tags hunk metadata", async () => {
+    const onHunkProposed = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          latex_code: "$$E = mc^2$$",
+          target_format: "equation",
+          is_safe: true,
+          lint_warnings: [],
+          hunk: {
+            hunk_id: "hunk_img_meta",
+            file_path: "main.tex",
+            base_etag: "e1",
+            start_line: 3,
+            end_line: 3,
+            original_text: "",
+            replacement_text: "$$E = mc^2$$",
+            cite_keys: [],
+            unknown_cite_keys: [],
+            overlap_warnings: [],
+            claim_evidence: [],
+            injection_warning: false,
+          },
+        }),
+    });
+    global.fetch = fetchMock;
+
+    const prevFileReader = globalThis.FileReader;
+    class MockFileReader {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      onerror: ((err: unknown) => void) | null = null;
+      readAsDataURL(_file: Blob) {
+        this.result = "data:image/png;base64,ZmFrZUltYWdl";
+        this.onload?.();
+      }
+    }
+    globalThis.FileReader = MockFileReader as unknown as typeof FileReader;
+
+    try {
+      const models: EnabledModelInfo[] = [
+        makeModel("text/only"),
+        { ...makeModel("vision/pro"), supports_vision: true, provider: "local" },
+      ];
+      render(
+        withModels(
+          models,
+          <VisualToLatexModal
+            projectId="proj_test"
+            csrfToken="csrf_123"
+            isOpen={true}
+            onClose={vi.fn()}
+            onHunkProposed={onHunkProposed}
+          />
+        )
+      );
+
+      fireEvent.click(screen.getByRole("tab", { name: /screenshot\/image to latex/i }));
+      const modelSelect = screen.getByLabelText("Vision Model") as unknown as { props: { value: string } };
+      expect(modelSelect.props.value).toBe("vision/pro");
+
+      fireEvent.change(screen.getByLabelText("Select Image"), {
+        target: { files: [{ name: "eq.png", type: "image/png" }] },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /convert to latex/i }));
+
+      await waitFor(() => {
+        expect(onHunkProposed).toHaveBeenCalledTimes(1);
+      });
+      const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(sentBody.image_base64).toBe("ZmFrZUltYWdl");
+      expect(sentBody.model).toBe("vision/pro");
+
+      const proposed = onHunkProposed.mock.calls[0][0];
+      expect(proposed.source_surface).toBe("quick_action");
+      expect(proposed.model_id).toBe("vision/pro");
+      expect(proposed.model_display_name).toBe("Name of vision/pro");
+      expect(proposed.provider).toBe("local");
+    } finally {
+      if (prevFileReader === undefined) delete (globalThis as any).FileReader;
+      else globalThis.FileReader = prevFileReader;
+    }
+  });
+
+  it("visual-to-latex image tab falls back gracefully when no models are enabled", async () => {
+    const onHunkProposed = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          latex_code: "$$x$$",
+          target_format: "equation",
+          is_safe: true,
+          lint_warnings: [],
+          hunk: {
+            hunk_id: "hunk_img_nomodel",
+            file_path: "main.tex",
+            base_etag: "e1",
+            start_line: 1,
+            end_line: 1,
+            original_text: "",
+            replacement_text: "$$x$$",
+            cite_keys: [],
+            unknown_cite_keys: [],
+            overlap_warnings: [],
+            claim_evidence: [],
+            injection_warning: false,
+          },
+        }),
+    });
+    global.fetch = fetchMock;
+
+    const prevFileReader = globalThis.FileReader;
+    class MockFileReader {
+      result: string | ArrayBuffer | null = null;
+      onload: (() => void) | null = null;
+      readAsDataURL(_file: Blob) {
+        this.result = "data:image/png;base64,QUJD";
+        this.onload?.();
+      }
+    }
+    globalThis.FileReader = MockFileReader as unknown as typeof FileReader;
+
+    try {
+      render(
+        <VisualToLatexModal
+          projectId="proj_test"
+          csrfToken="csrf_123"
+          isOpen={true}
+          onClose={vi.fn()}
+          onHunkProposed={onHunkProposed}
+        />
+      );
+
+      fireEvent.click(screen.getByRole("tab", { name: /screenshot\/image to latex/i }));
+      expect(screen.queryByLabelText("Vision Model")).toBeNull();
+      fireEvent.change(screen.getByLabelText("Select Image"), {
+        target: { files: [{ name: "eq.png", type: "image/png" }] },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /convert to latex/i }));
+
+      await waitFor(() => {
+        expect(onHunkProposed).toHaveBeenCalledTimes(1);
+      });
+      const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(sentBody.model).toBeUndefined();
+      const proposed = onHunkProposed.mock.calls[0][0];
+      expect(proposed.source_surface).toBe("quick_action");
+      expect(proposed.model_id).toBe("");
+      expect(proposed.model_display_name).toBe("");
+      expect(proposed.provider).toBe("openrouter");
+    } finally {
+      if (prevFileReader === undefined) delete (globalThis as any).FileReader;
+      else globalThis.FileReader = prevFileReader;
+    }
   });
 });

@@ -235,3 +235,22 @@ def test_folders_move_and_delete(tmp_path: Path) -> None:
     assert "parts" not in service.list_folders(pid)
     with pytest.raises(FileNotFoundError):
         service.delete_folder(pid, "parts")
+
+
+def test_validate_project_rel_path_rejects_dot_root(tmp_path: Path) -> None:
+    from app.projects.service import validate_project_rel_path
+
+    service = _make_service(tmp_path)
+    meta = service.create_project(name="Dot Guard", template="blank")
+    project_dir = service.get_project_dir(meta.project_id)
+
+    for root_like in (".", "./", "./.", " /./ "):
+        with pytest.raises(PermissionError, match="Project root"):
+            validate_project_rel_path(project_dir, root_like)
+
+    with pytest.raises(PermissionError):
+        service.read_file(meta.project_id, ".")
+    with pytest.raises(PermissionError):
+        service.create_folder(meta.project_id, ".")
+    with pytest.raises(PermissionError):
+        service.delete_folder(meta.project_id, ".")

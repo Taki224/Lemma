@@ -54,31 +54,53 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     stripped = _FENCE_RE.sub("", raw.strip()).strip()
     if not stripped:
         return None
-    candidates = [stripped]
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start != -1 and end > start:
-        candidates.append(stripped[start : end + 1])
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    return None
+    decoder = json.JSONDecoder()
+    first_status_dict: dict[str, Any] | None = None
+    first_dict: dict[str, Any] | None = None
+    for candidate in (stripped, raw):
+        idx = 0
+        while idx < len(candidate):
+            brace = candidate.find("{", idx)
+            if brace == -1:
+                break
+            try:
+                parsed, _end = decoder.raw_decode(candidate, brace)
+            except json.JSONDecodeError:
+                idx = brace + 1
+                continue
+            if isinstance(parsed, dict):
+                if "action" in parsed:
+                    return parsed
+                if first_status_dict is None and any(k in parsed for k in ("status", "finding")):
+                    first_status_dict = parsed
+                if first_dict is None:
+                    first_dict = parsed
+            idx = brace + 1
+    return first_status_dict if first_status_dict is not None else first_dict
 
 
 def _parse_positive_int(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool):
         return None
-    return value if value >= 1 else None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned.isascii() and cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed >= 1 else None
+    return None
 
 
 def _parse_pages(value: Any) -> list[int] | None:
     if not isinstance(value, list):
-        return None
-    pages = [item for item in value if isinstance(item, int) and not isinstance(item, bool) and item >= 1]
+        single = _parse_positive_int(value)
+        return [single] if single is not None else None
+    pages: list[int] = []
+    for item in value:
+        parsed = _parse_positive_int(item)
+        if parsed is not None:
+            pages.append(parsed)
     return pages or None
 
 
@@ -130,8 +152,9 @@ def parse_agent_step_decision(
         query = raw_query.strip() if isinstance(raw_query, str) else ""
         if not query:
             return AgentStepDecision(status=status, action="answer")
-        fixed_status = LITERATURE_STATUS if action_str == "find_papers" else WEB_STATUS
-        return AgentStepDecision(status=fixed_status, action=action_str, query=query)  # type: ignore[arg-type]
+        if action_str == "find_papers":
+            return AgentStepDecision(status=LITERATURE_STATUS, action="find_papers", query=query)
+        return AgentStepDecision(status=WEB_STATUS, action="web_search", query=query)
 
     if action_str != "read":
         return AgentStepDecision(status=status, action="answer")

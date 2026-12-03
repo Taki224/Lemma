@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import secrets as pysecrets
+import sqlite3
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import dataclass
 from typing import Any
@@ -149,7 +152,7 @@ def _estimate_prompt_tokens(
             total_chars += len(content)
         elif isinstance(content, list):
             for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
+                if isinstance(part, dict) and part.get("type") in {"text", "input_text"}:
                     total_chars += len(str(part.get("text", "")))
     text_tokens = max(1, total_chars // 4)
     image_tokens = 1000 * len(vision_images) if vision_images else 0
@@ -260,8 +263,8 @@ class OpenRouterClient:
                     self._cached_models = parsed
                     self.catalog_is_live = True
                     return list(parsed)
-        except Exception:
-            pass
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Failed to fetch OpenRouter model catalog: %s", exc)
 
         self._cached_models = list(DEFAULT_FALLBACK_MODELS)
         self.catalog_is_live = False
@@ -333,8 +336,8 @@ class OpenRouterClient:
                         )
                     )
                 return parsed, True
-        except Exception:
-            pass
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Failed to fetch local model catalog: %s", exc)
         return [], False
 
     def estimate_cost_usd(
@@ -403,8 +406,8 @@ class OpenRouterClient:
                 except Exception:
                     try:
                         conn.execute("ROLLBACK;")
-                    except Exception:
-                        pass
+                    except sqlite3.Error as rollback_exc:
+                        logger.warning("Rollback failed after reserve_spend error: %s", rollback_exc)
                     raise
 
         return reservation_id
@@ -434,6 +437,120 @@ class OpenRouterClient:
                     (reservation_id,),
                 )
 
+    def supports_apply_patch(self, model: str) -> bool:
+        """Return True when `model` is an enabled OpenRouter model eligible for apply_patch."""
+        enabled_model = self.registry.get_model(model)
+        return enabled_model is not None and enabled_model.provider != "local"
+
+    def supports_vision(self, model: str) -> bool:
+        """Return True when `model` supports vision inputs (or is unknown in registry)."""
+        if not model:
+            return True
+        enabled_model = self.registry.get_model(model)
+        return True if enabled_model is None else bool(enabled_model.supports_vision)
+
+    def _openrouter_headers(self) -> dict[str, str]:
+        api_key = self.secrets.get("openrouter_api_key")
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        elif self._http_client is None:
+            raise OpenRouterError(
+                "OpenRouter API key is not configured in /data/config/secrets.yaml."
+            )
+        return headers
+
+    async def _post_openrouter_json(
+        self, endpoint: str, payload: dict[str, Any], headers: dict[str, str], label: str
+    ) -> Any:
+        try:
+            if self._http_client is not None:
+                resp = await self._http_client.post(endpoint, json=payload, headers=headers)
+            else:
+                async with httpx.AsyncClient(base_url=OPENROUTER_BASE_URL, timeout=120.0) as client:
+                    resp = await client.post(endpoint, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            raise OpenRouterError(f"OpenRouter request failed: {exc}") from exc
+
+        if resp.status_code >= 400:
+            raise OpenRouterError(
+                f"OpenRouter {label} failed with status {resp.status_code}: {resp.text}"
+            )
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise OpenRouterError("OpenRouter returned invalid JSON.") from exc
+
+    def _actual_cost_usd(
+        self, model: str, usage: dict[str, Any], actual_prompt: int, actual_completion: int
+    ) -> float:
+        for key in ("cost", "total_cost"):
+            raw_cost = usage.get(key)
+            if raw_cost is not None and not isinstance(raw_cost, bool):
+                try:
+                    parsed = float(raw_cost)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(parsed):
+                    return max(0.0, parsed)
+        return self.estimate_cost_usd(
+            model=model,
+            prompt_tokens=actual_prompt,
+            completion_tokens=actual_completion,
+        )
+
+    async def _execute_chat_completion_with_retry(
+        self,
+        *,
+        model: str,
+        payload: dict[str, Any],
+        est_prompt_tokens: int,
+        post_fn: Callable[[dict[str, Any]], Awaitable[Any]],
+    ) -> tuple[str, int, int, dict[str, Any], str | None]:
+        current_payload = payload
+        for attempt in range(2):
+            data = await post_fn(current_payload)
+            try:
+                content_text, actual_prompt, actual_completion, usage, finish_reason = (
+                    _parse_completion_payload(data, est_prompt_tokens)
+                )
+            except OpenRouterFinishError as exc:
+                if attempt == 0:
+                    logger.warning(
+                        "Retrying completion for model=%s after finish_reason='error' (native_finish_reason=%s)",
+                        model,
+                        exc.native_finish_reason,
+                    )
+                    if (
+                        (exc.native_finish_reason or "").upper() == "MALFORMED_FUNCTION_CALL"
+                        and "tools" not in current_payload
+                    ):
+                        current_payload = {
+                            **current_payload,
+                            "messages": _append_no_tools_reminder(current_payload["messages"]),
+                        }
+                    await asyncio.sleep(0.25)
+                    continue
+                raise
+            if (
+                attempt == 0
+                and finish_reason == "tool_calls"
+                and not content_text.strip()
+                and "tools" not in current_payload
+            ):
+                logger.warning(
+                    "Retrying completion for model=%s after empty content with finish_reason='tool_calls'",
+                    model,
+                )
+                current_payload = {
+                    **current_payload,
+                    "messages": _append_no_tools_reminder(current_payload["messages"]),
+                }
+                await asyncio.sleep(0.25)
+                continue
+            return content_text, actual_prompt, actual_completion, usage, finish_reason
+        raise OpenRouterError("Completion retry loop exhausted unexpectedly.")
+
     async def complete(
         self,
         model: str,
@@ -443,7 +560,7 @@ class OpenRouterClient:
         extra_body: dict[str, Any] | None = None,
         session_id: str | None = None,
     ) -> CompletionResult:
-        enabled_model = self.registry.get_model(model)
+        enabled_model = await asyncio.to_thread(self.registry.get_model, model)
         is_local = enabled_model is not None and enabled_model.provider == "local"
 
         if not is_local and not self.settings.privacy_consent_accepted:
@@ -476,7 +593,9 @@ class OpenRouterClient:
             completion_tokens=bounded_max_tokens,
         )
 
-        reservation_id = self.reserve_spend(model=model, estimated_usd=estimated_usd)
+        reservation_id = await asyncio.to_thread(
+            self.reserve_spend, model=model, estimated_usd=estimated_usd
+        )
 
         try:
             formatted_messages = _format_messages_with_vision(messages, vision_images)
@@ -497,77 +616,24 @@ class OpenRouterClient:
                     "zdr": True,
                 }
 
-            api_key = self.secrets.get("openrouter_api_key")
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            elif self._http_client is None:
-                raise OpenRouterError(
-                    "OpenRouter API key is not configured in /data/config/secrets.yaml."
+            headers = self._openrouter_headers()
+
+            async def post_remote(req_payload: dict[str, Any]) -> Any:
+                return await self._post_openrouter_json(
+                    "/chat/completions", req_payload, headers, "completion"
                 )
 
-            for attempt in range(2):
-                try:
-                    if self._http_client is not None:
-                        resp = await self._http_client.post(
-                            "/chat/completions",
-                            json=payload,
-                            headers=headers,
-                        )
-                    else:
-                        async with httpx.AsyncClient(
-                            base_url=OPENROUTER_BASE_URL, timeout=120.0
-                        ) as client:
-                            resp = await client.post(
-                                "/chat/completions",
-                                json=payload,
-                                headers=headers,
-                            )
-                except httpx.HTTPError as exc:
-                    raise OpenRouterError(f"OpenRouter request failed: {exc}") from exc
-
-                if resp.status_code >= 400:
-                    raise OpenRouterError(
-                        f"OpenRouter completion failed with status {resp.status_code}: {resp.text}"
-                    )
-
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise OpenRouterError("OpenRouter returned invalid JSON.") from exc
-                try:
-                    content_text, actual_prompt, actual_completion, usage, finish_reason = (
-                        _parse_completion_payload(data, est_prompt_tokens)
-                    )
-                    break
-                except OpenRouterFinishError as exc:
-                    if attempt == 0:
-                        logger.warning(
-                            "Retrying OpenRouter completion for model=%s after finish_reason='error' (native_finish_reason=%s)",
-                            model,
-                            exc.native_finish_reason,
-                        )
-                        if (
-                            (exc.native_finish_reason or "").upper() == "MALFORMED_FUNCTION_CALL"
-                            and "tools" not in payload
-                        ):
-                            payload = {
-                                **payload,
-                                "messages": _append_no_tools_reminder(payload["messages"]),
-                            }
-                        await asyncio.sleep(0.25)
-                        continue
-                    raise
-            if "cost" in usage or "total_cost" in usage:
-                actual_usd = float(usage.get("cost") or usage.get("total_cost") or 0.0)
-            else:
-                actual_usd = self.estimate_cost_usd(
+            content_text, actual_prompt, actual_completion, usage, finish_reason = (
+                await self._execute_chat_completion_with_retry(
                     model=model,
-                    prompt_tokens=actual_prompt,
-                    completion_tokens=actual_completion,
+                    payload=payload,
+                    est_prompt_tokens=est_prompt_tokens,
+                    post_fn=post_remote,
                 )
+            )
+            actual_usd = self._actual_cost_usd(model, usage, actual_prompt, actual_completion)
 
-            self.reconcile_spend(reservation_id, actual_usd)
+            await asyncio.to_thread(self.reconcile_spend, reservation_id, actual_usd)
             return CompletionResult(
                 content=content_text,
                 model=model,
@@ -578,7 +644,7 @@ class OpenRouterClient:
                 finish_reason=finish_reason,
             )
         except BaseException:
-            self.release_spend(reservation_id)
+            await asyncio.to_thread(self.release_spend, reservation_id)
             raise
 
     async def apply_patch(
@@ -586,9 +652,11 @@ class OpenRouterClient:
         model: str,
         messages: list[dict[str, Any]],
         max_tokens: int = 4096,
+        session_id: str | None = None,
+        vision_images: list[bytes] | None = None,
     ) -> ApplyPatchResult:
         """Ask the Responses API for an apply_patch tool call. Does not write files."""
-        enabled_model = self.registry.get_model(model)
+        enabled_model = await asyncio.to_thread(self.registry.get_model, model)
         is_local = enabled_model is not None and enabled_model.provider == "local"
         if is_local:
             raise OpenRouterError("Apply patch is only available for OpenRouter models.")
@@ -602,15 +670,19 @@ class OpenRouterClient:
             )
 
         bounded_max_tokens = max(1, min(int(max_tokens), 32768))
-        est_prompt_tokens = _estimate_prompt_tokens(messages)
+        est_prompt_tokens = _estimate_prompt_tokens(messages, vision_images)
         estimated_usd = self.estimate_cost_usd(
             model=model,
             prompt_tokens=est_prompt_tokens,
             completion_tokens=bounded_max_tokens,
         )
-        reservation_id = self.reserve_spend(model=model, estimated_usd=estimated_usd)
+        reservation_id = await asyncio.to_thread(
+            self.reserve_spend, model=model, estimated_usd=estimated_usd
+        )
         try:
-            instructions, input_items = _messages_to_responses_input(messages)
+            instructions, input_items = _messages_to_responses_input(
+                messages, vision_images=vision_images
+            )
             payload: dict[str, Any] = {
                 "model": model,
                 "instructions": instructions,
@@ -625,56 +697,25 @@ class OpenRouterClient:
                     }
                 ],
             }
+            if session_id and session_id.strip():
+                payload["session_id"] = session_id.strip()[:256]
             if getattr(self.settings, "zdr_enabled", True):
                 payload["provider"] = {"data_collection": "deny", "zdr": True}
 
-            api_key = self.secrets.get("openrouter_api_key")
-            headers: dict[str, str] = {"Content-Type": "application/json"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            elif self._http_client is None:
-                raise OpenRouterError(
-                    "OpenRouter API key is not configured in /data/config/secrets.yaml."
-                )
-
-            try:
-                if self._http_client is not None:
-                    resp = await self._http_client.post(
-                        "/responses", json=payload, headers=headers
-                    )
-                else:
-                    async with httpx.AsyncClient(
-                        base_url=OPENROUTER_BASE_URL, timeout=120.0
-                    ) as client:
-                        resp = await client.post("/responses", json=payload, headers=headers)
-            except httpx.HTTPError as exc:
-                raise OpenRouterError(f"OpenRouter request failed: {exc}") from exc
-
-            if resp.status_code >= 400:
-                raise OpenRouterError(
-                    f"OpenRouter responses failed with status {resp.status_code}: {resp.text}"
-                )
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                raise OpenRouterError("OpenRouter returned invalid JSON.") from exc
+            headers = self._openrouter_headers()
+            data = await self._post_openrouter_json(
+                "/responses", payload, headers, "responses"
+            )
             if not isinstance(data, dict):
                 raise OpenRouterError("OpenRouter returned an unexpected responses payload.")
-            if data.get("error") and not data.get("output"):
+            if data.get("error"):
                 raise OpenRouterError(f"OpenRouter responses failed: {data.get('error')}")
 
             content_text, operations, actual_prompt, actual_completion, usage, finish_reason = (
                 _parse_responses_payload(data, est_prompt_tokens)
             )
-            if "cost" in usage or "total_cost" in usage:
-                actual_usd = float(usage.get("cost") or usage.get("total_cost") or 0.0)
-            else:
-                actual_usd = self.estimate_cost_usd(
-                    model=model,
-                    prompt_tokens=actual_prompt,
-                    completion_tokens=actual_completion,
-                )
-            self.reconcile_spend(reservation_id, actual_usd)
+            actual_usd = self._actual_cost_usd(model, usage, actual_prompt, actual_completion)
+            await asyncio.to_thread(self.reconcile_spend, reservation_id, actual_usd)
             return ApplyPatchResult(
                 content=content_text,
                 operations=operations,
@@ -685,7 +726,7 @@ class OpenRouterClient:
                 finish_reason=finish_reason,
             )
         except BaseException:
-            self.release_spend(reservation_id)
+            await asyncio.to_thread(self.release_spend, reservation_id)
             raise
 
     async def _complete_local(
@@ -716,40 +757,45 @@ class OpenRouterClient:
         if local_api_key:
             headers["Authorization"] = f"Bearer {local_api_key}"
 
-        try:
-            if self._http_client is not None:
-                resp = await self._http_client.post(
-                    f"{target_base_url}/chat/completions",
-                    json=payload,
-                    headers=headers,
-                )
-            else:
-                async with httpx.AsyncClient(
-                    base_url=target_base_url, timeout=120.0
-                ) as client:
-                    resp = await client.post(
-                        "/chat/completions",
-                        json=payload,
+        async def post_local(req_payload: dict[str, Any]) -> Any:
+            try:
+                if self._http_client is not None:
+                    resp = await self._http_client.post(
+                        f"{target_base_url}/chat/completions",
+                        json=req_payload,
                         headers=headers,
                     )
-        except httpx.HTTPError as exc:
-            raise OpenRouterError(
-                f"Local model server error ({target_base_url}): {exc}"
-            ) from exc
+                else:
+                    async with httpx.AsyncClient(
+                        base_url=target_base_url, timeout=120.0
+                    ) as client:
+                        resp = await client.post(
+                            "/chat/completions",
+                            json=req_payload,
+                            headers=headers,
+                        )
+            except httpx.HTTPError as exc:
+                logger.warning("Local model server request failed: %s", exc)
+                raise OpenRouterError("Local model request failed.") from exc
 
-        if resp.status_code >= 400:
-            raise OpenRouterError(
-                f"Local model completion failed with status {resp.status_code}: {resp.text}"
-            )
+            if resp.status_code >= 400:
+                raise OpenRouterError(
+                    f"Local model completion failed with status {resp.status_code}: {resp.text}"
+                )
 
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise OpenRouterError(
-                f"Local model server ({target_base_url}) returned invalid JSON."
-            ) from exc
+            try:
+                return resp.json()
+            except ValueError as exc:
+                logger.warning("Local model server returned invalid JSON: %s", exc)
+                raise OpenRouterError("Local model server returned invalid JSON.") from exc
+
         content_text, actual_prompt, actual_completion, _, finish_reason = (
-            _parse_completion_payload(data, est_prompt_tokens)
+            await self._execute_chat_completion_with_retry(
+                model=model,
+                payload=payload,
+                est_prompt_tokens=est_prompt_tokens,
+                post_fn=post_local,
+            )
         )
         return CompletionResult(
             content=content_text,
@@ -769,10 +815,19 @@ def _format_messages_with_vision(
     formatted_messages = [dict(m) for m in messages]
     if not vision_images:
         return formatted_messages
-    if not formatted_messages:
+    target_idx = next(
+        (
+            i
+            for i in range(len(formatted_messages) - 1, -1, -1)
+            if formatted_messages[i].get("role") != "system"
+        ),
+        None,
+    )
+    if target_idx is None:
         formatted_messages.append({"role": "user", "content": ""})
-    last_msg = dict(formatted_messages[-1])
-    raw_content = last_msg.get("content", "")
+        target_idx = len(formatted_messages) - 1
+    target_msg = dict(formatted_messages[target_idx])
+    raw_content = target_msg.get("content", "")
     content_parts: list[dict[str, Any]] = []
     if isinstance(raw_content, str):
         if raw_content:
@@ -788,8 +843,8 @@ def _format_messages_with_vision(
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
             }
         )
-    last_msg["content"] = content_parts
-    formatted_messages[-1] = last_msg
+    target_msg["content"] = content_parts
+    formatted_messages[target_idx] = target_msg
     return formatted_messages
 
 
@@ -860,22 +915,65 @@ def _parse_completion_payload(
     return content_text, actual_prompt, actual_completion, usage, finish_reason
 
 
+def _responses_content_from_parts(parts: list[Any]) -> str | list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    has_image = False
+    for part in parts:
+        if isinstance(part, str):
+            if part:
+                converted.append({"type": "input_text", "text": part})
+            continue
+        if not isinstance(part, dict):
+            continue
+        ptype = part.get("type")
+        if ptype in {"text", "input_text"}:
+            text = str(part.get("text") or "")
+            if text:
+                converted.append({"type": "input_text", "text": text})
+        elif ptype == "image_url":
+            raw_url = part.get("image_url")
+            url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if isinstance(url, str) and url:
+                has_image = True
+                converted.append({"type": "input_image", "image_url": url})
+        elif ptype == "input_image":
+            url = part.get("image_url")
+            if isinstance(url, str) and url:
+                has_image = True
+                converted.append({"type": "input_image", "image_url": url})
+    if not converted:
+        return ""
+    if not has_image:
+        return "\n".join(item["text"] for item in converted if "text" in item)
+    return converted
+
+
 def _messages_to_responses_input(
     messages: list[dict[str, Any]],
-) -> tuple[str, list[dict[str, str]]]:
+    *,
+    vision_images: list[bytes] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    formatted = _format_messages_with_vision(messages, vision_images)
     instructions: list[str] = []
-    items: list[dict[str, str]] = []
-    for message in messages:
+    items: list[dict[str, Any]] = []
+    for message in formatted:
         role = str(message.get("role") or "user")
         content = message.get("content")
-        text = content if isinstance(content, str) else str(content or "")
+        if isinstance(content, list):
+            encoded = _responses_content_from_parts(content)
+        else:
+            encoded = content if isinstance(content, str) else str(content or "")
         if role == "system":
-            if text:
-                instructions.append(text)
+            if isinstance(encoded, str) and encoded:
+                instructions.append(encoded)
+            elif isinstance(encoded, list):
+                text = "\n".join(str(p.get("text") or "") for p in encoded if p.get("type") == "input_text")
+                if text:
+                    instructions.append(text)
             continue
         if role not in {"user", "assistant"}:
             role = "user"
-        items.append({"role": role, "content": text})
+        items.append({"role": role, "content": encoded})
     return "\n\n".join(instructions), items
 
 
@@ -935,16 +1033,19 @@ def _parse_responses_payload(
         usage = {}
     content_text = "\n".join(part for part in texts if part).strip()
     actual_prompt = int(usage.get("input_tokens") or usage.get("prompt_tokens") or est_prompt_tokens)
+    est_output_chars = len(content_text) + sum(
+        len(op.path) + len(op.diff) for op in operations
+    )
     actual_completion = int(
         usage.get("output_tokens")
         or usage.get("completion_tokens")
-        or max(1, len(content_text) // 4)
+        or max(1, est_output_chars // 4)
     )
     status = data.get("status")
     finish_reason = status.strip().lower() if isinstance(status, str) and status.strip() else None
 
     error = data.get("error")
-    if finish_reason == "failed" or (error and not content_text and not operations):
+    if finish_reason == "failed" or error:
         detail = error or data.get("incomplete_details") or f"status={status!r}"
         logger.warning(
             "OpenRouter responses failed (id=%s, model=%s, status=%s, output_types=%s, error=%s)",

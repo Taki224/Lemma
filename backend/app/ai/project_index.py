@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import posixpath
 import re
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
@@ -12,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from app.ai.apply_patch import _normalize_rel_path as _shared_normalize_rel_path
 from app.ai.manuscript_context import _HEADING_RANK, _HEADING_RE, _heading_title, _iter_code_lines
 from app.db import DatabaseManager
 from app.projects.service import ProjectService
@@ -394,11 +394,7 @@ def index_bib_text(
 
 
 def _normalize_rel_path(rel_path: str) -> str:
-    cleaned = rel_path.strip().replace("\\", "/")
-    if not cleaned:
-        return ""
-    norm = posixpath.normpath(cleaned).lstrip("/")
-    return "" if norm == "." else norm
+    return _shared_normalize_rel_path(rel_path)
 
 
 def _is_indexable_path(rel_path: str) -> bool:

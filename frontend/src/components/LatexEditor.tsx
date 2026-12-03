@@ -14,8 +14,15 @@ import {
   type DiffHunkActions,
   type ProposedHunkItem,
   acceptProposedHunk,
+  createFetchTimeout,
+  encodeProjectFileUrl,
   inlineDiffExtension,
+  normalizeFilePath,
+  normalizeLineEndings,
+  readHttpErrorDetail,
   rejectProposedHunk,
+  removeDiffHunkEffect,
+  resolveCsrfToken,
   setDiffHunksEffect,
 } from "./DiffExtension";
 
@@ -83,6 +90,7 @@ export interface LatexEditorProps {
   onHunkAccepted?: (hunk: ProposedHunkItem) => void;
   onDirtyChange?: (filePath: string, content: string | null) => void;
   onEditorContext?: (snapshot: EditorContextSnapshot) => void;
+  enqueueFileMutation?: (targetFilePath: string, task: () => Promise<unknown>) => Promise<unknown>;
   pdfAvailable?: boolean;
   readOnly?: boolean;
   // Shown for a Zotero-linked bibliography: locks manual editing and shows the Zotero sync banner.
@@ -108,17 +116,16 @@ export function LatexEditor({
   jumpNonce,
   flashOnMount = false,
   snapToHeading = false,
-  diagnostics = [],
   proposedHunks = [],
   csrfToken = "",
   onForwardSync,
   onSaveSuccess,
   onTriggerCompile,
-  onProposeHunk,
   onHunkResolved,
   onHunkAccepted,
   onDirtyChange,
   onEditorContext,
+  enqueueFileMutation: enqueueFileMutationProp,
   pdfAvailable = true,
   readOnly = false,
   zoteroSynced = false,
@@ -130,7 +137,9 @@ export function LatexEditor({
   zoteroSyncStatus = null,
   bibEntries = [],
 }: LatexEditorProps): React.ReactElement {
-  const [content, setContent] = useState<string>(draftContent ?? initialContent);
+  const normalizedInitial = normalizeLineEndings(initialContent);
+  const normalizedDraft = draftContent != null ? normalizeLineEndings(draftContent) : undefined;
+  const [content, setContent] = useState<string>(normalizedDraft ?? normalizedInitial);
   const [etag, setEtag] = useState<string | null>(initialEtag);
   const [activeLine, setActiveLine] = useState<number>(cursorLine);
   const [selectedRange, setSelectedRange] = useState<{
@@ -142,11 +151,18 @@ export function LatexEditor({
     currentEtag: string;
     serverContent: string;
   } | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const isZoteroSynced = Boolean(zoteroSynced || onZoteroSync || onZoteroDisconnect);
   const effectiveReadOnly = readOnly || isZoteroSynced;
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const projectIdRef = useRef(projectId);
+  projectIdRef.current = projectId;
+  const filePathRef = useRef(filePath);
+  filePathRef.current = filePath;
+  const csrfTokenRef = useRef(csrfToken);
+  csrfTokenRef.current = csrfToken;
   const readOnlyRef = useRef(effectiveReadOnly);
   readOnlyRef.current = effectiveReadOnly;
   const bibEntriesRef = useRef<BibEntry[]>(bibEntries);
@@ -167,19 +183,76 @@ export function LatexEditor({
   onSaveSuccessRef.current = onSaveSuccess;
   const onHunkAcceptedRef = useRef(onHunkAccepted);
   onHunkAcceptedRef.current = onHunkAccepted;
+  const enqueueFileMutationPropRef = useRef(enqueueFileMutationProp);
+  enqueueFileMutationPropRef.current = enqueueFileMutationProp;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const normalizedFilePath = normalizeFilePath(filePath);
   // A hunk for another file would be anchored and saved against this file's buffer.
-  const fileHunks = proposedHunks.filter((h) => h.file_path === filePath);
+  const fileHunks = proposedHunks.filter(
+    (h) => normalizeFilePath(h.file_path) === normalizedFilePath
+  );
   // True while the editor applies content loaded from props, so those updates are not reported as user edits.
   // The first applied jump is the mount: scroll but do not flash (unless a jump request mounted the editor).
   const isInitialJumpRef = useRef(!flashOnMount);
   const appliedJumpRef = useRef<string | null>(null);
   const programmaticLoadRef = useRef(false);
-  const savedContentRef = useRef(initialContent);
-  const isDirtyRef = useRef(draftContent != null && draftContent !== initialContent);
+  const mutatingFilePathRef = useRef<string | null>(null);
+  const mutatingFilesRef = useRef<Set<string>>(new Set());
+  const localFileMutationQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const savedContentRef = useRef(normalizedInitial);
+  const latestDocRef = useRef(normalizedDraft ?? normalizedInitial);
+  const isDirtyRef = useRef(
+    normalizedDraft != null && normalizedDraft !== normalizedInitial
+  );
   const draftContentRef = useRef(draftContent);
   draftContentRef.current = draftContent;
-  const contentReady = contentFilePath === undefined || contentFilePath === filePath;
+  const contentReady =
+    contentFilePath === undefined ||
+    normalizeFilePath(contentFilePath || "") === normalizedFilePath;
+  const contentReadyRef = useRef(contentReady);
+  contentReadyRef.current = contentReady;
+  const loadedProjectIdRef = useRef(projectId);
   const loadedFilePathRef = useRef(filePath);
+
+  function enqueueFileMutation<T>(
+    targetProjectId: string,
+    targetFilePath: string,
+    task: () => Promise<T>
+  ): Promise<T> {
+    const fileKey = `${targetProjectId}:${normalizeFilePath(targetFilePath)}`;
+    const runTask = async () => {
+      mutatingFilesRef.current.add(fileKey);
+      mutatingFilePathRef.current = fileKey;
+      try {
+        return await task();
+      } finally {
+        mutatingFilesRef.current.delete(fileKey);
+        if (mutatingFilePathRef.current === fileKey) {
+          const remaining = mutatingFilesRef.current.values().next().value;
+          mutatingFilePathRef.current = remaining ?? null;
+        }
+      }
+    };
+    if (enqueueFileMutationPropRef.current) {
+      return enqueueFileMutationPropRef.current(targetFilePath, runTask) as Promise<T>;
+    }
+    const prev = localFileMutationQueuesRef.current.get(fileKey) ?? Promise.resolve();
+    const run = prev.then(runTask);
+    const tail = run.catch(() => undefined);
+    localFileMutationQueuesRef.current.set(fileKey, tail);
+    tail.finally(() => {
+      if (localFileMutationQueuesRef.current.get(fileKey) === tail) {
+        localFileMutationQueuesRef.current.delete(fileKey);
+      }
+    });
+    return run;
+  }
 
   useEffect(() => {
     if (!contentReady) return;
@@ -191,7 +264,7 @@ export function LatexEditor({
     });
   }, [contentReady, filePath, content, activeLine, selectedRange]);
 
-  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [savingFileKey, setSavingFileKey] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [searchCaseSensitive, setSearchCaseSensitive] = useState<boolean>(false);
@@ -219,18 +292,29 @@ export function LatexEditor({
   }, [searchOpen, searchMatches, activeSearchIndex, filePath]);
 
   useEffect(() => {
-    const switchedFile = loadedFilePathRef.current !== filePath;
+    setSaveError(null);
+    setConflictState(null);
+  }, [projectId, filePath]);
+
+  useEffect(() => {
+    const switchedFile =
+      loadedProjectIdRef.current !== projectId || loadedFilePathRef.current !== filePath;
+    loadedProjectIdRef.current = projectId;
     loadedFilePathRef.current = filePath;
     // A file switch leaves the previous file's buffer dirty in the parent; this editor now shows a different file.
     if (switchedFile) isDirtyRef.current = false;
     // The new file's content is still loading: keep what is shown rather than flashing the wrong file's text.
     if (!contentReady) return;
-    const draft = draftContentRef.current;
-    const nextText = draft ?? initialContent;
-    const nextDirty = draft != null && draft !== initialContent;
+    const normInit = normalizeLineEndings(initialContent);
+    const rawDraft = draftContentRef.current;
+    const normDraft = rawDraft != null ? normalizeLineEndings(rawDraft) : undefined;
+    const nextText = normDraft ?? normInit;
+    const nextDirty = normDraft != null && normDraft !== normInit;
     setContent(nextText);
     setEtag(initialEtag);
-    savedContentRef.current = initialContent;
+    etagRef.current = initialEtag;
+    savedContentRef.current = normInit;
+    latestDocRef.current = nextText;
     // Reloading the same file from disk clears its dirty entry in the parent.
     if (isDirtyRef.current && !nextDirty) onDirtyChangeRef.current?.(filePath, null);
     isDirtyRef.current = nextDirty;
@@ -244,7 +328,7 @@ export function LatexEditor({
         programmaticLoadRef.current = false;
       }
     }
-  }, [filePath, initialContent, initialEtag, contentReady, reloadKey]);
+  }, [projectId, filePath, initialContent, initialEtag, contentReady, reloadKey]);
 
   useEffect(() => {
     if (viewRef.current) {
@@ -259,41 +343,126 @@ export function LatexEditor({
     const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
     const hunkActions: DiffHunkActions = {
       onAccept: async (view, hunk, choice) => {
-        if (readOnlyRef.current) return "The editor is read-only right now.";
-        const result = await acceptProposedHunk({
-          view,
-          currentEtag: etagRef.current,
-          hunk,
-          projectId,
-          allowUnknownCitations: choice.allowUnknownCitations,
-          rejectedCiteKeys: choice.rejectedCiteKeys,
+        const targetProjectId = projectId;
+        const targetFilePath = filePath;
+        return enqueueFileMutation(targetProjectId, targetFilePath, async () => {
+          if (
+            !mountedRef.current ||
+            projectIdRef.current !== targetProjectId ||
+            filePathRef.current !== targetFilePath ||
+            viewRef.current !== view
+          ) {
+            return "File changed before edit could be applied.";
+          }
+          if (!contentReadyRef.current) {
+            return "File is still loading; please wait before applying edits.";
+          }
+          if (readOnlyRef.current) return "The editor is read-only right now.";
+
+          const result = await acceptProposedHunk({
+            view,
+            currentEtag: etagRef.current,
+            hunk,
+            projectId: targetProjectId,
+            csrfToken: resolveCsrfToken(csrfTokenRef.current),
+            allowUnknownCitations: choice.allowUnknownCitations,
+            rejectedCiteKeys: choice.rejectedCiteKeys,
+            runProgrammaticDispatch: (apply) => {
+              programmaticLoadRef.current = true;
+              try {
+                apply();
+              } finally {
+                programmaticLoadRef.current = false;
+              }
+            },
+          });
+          if (!result.accepted) {
+            if (
+              mountedRef.current &&
+              projectIdRef.current === targetProjectId &&
+              filePathRef.current === targetFilePath
+            ) {
+              if (
+                result.conflict &&
+                typeof result.conflictCurrentEtag === "string" &&
+                typeof result.conflictServerContent === "string"
+              ) {
+                setConflictState({
+                  currentEtag: result.conflictCurrentEtag,
+                  serverContent: result.conflictServerContent,
+                });
+              }
+              if (result.newEtag) {
+                etagRef.current = result.newEtag;
+                setEtag(result.newEtag);
+              }
+            }
+            return result.blockedReason || "Could not apply this edit.";
+          }
+          if (!mountedRef.current || projectIdRef.current !== targetProjectId) {
+            return null;
+          }
+          if (filePathRef.current !== targetFilePath) {
+            onDirtyChangeRef.current?.(targetFilePath, null);
+            onHunkAcceptedRef.current?.(hunk);
+            onHunkResolvedRef.current?.(hunk.hunk_id);
+            return null;
+          }
+          // The accepted buffer was saved to disk, so it is the new clean baseline.
+          const saved = view.state.doc.toString();
+          const activeView = viewRef.current;
+          if (activeView && activeView !== view) {
+            programmaticLoadRef.current = true;
+            try {
+              activeView.dispatch({
+                ...(activeView.state.doc.toString() !== saved
+                  ? { changes: { from: 0, to: activeView.state.doc.length, insert: saved } }
+                  : {}),
+                effects: removeDiffHunkEffect.of(hunk.hunk_id),
+              });
+            } finally {
+              programmaticLoadRef.current = false;
+            }
+          }
+          savedContentRef.current = saved;
+          latestDocRef.current = saved;
+          setContent(saved);
+          if (result.newEtag) {
+            etagRef.current = result.newEtag;
+            setEtag(result.newEtag);
+          }
+          if (isDirtyRef.current || draftContentRef.current != null) {
+            isDirtyRef.current = false;
+            onDirtyChangeRef.current?.(targetFilePath, null);
+          }
+          if (result.newEtag) onSaveSuccessRef.current?.(result.newEtag, saved);
+          onHunkAcceptedRef.current?.(hunk);
+          onHunkResolvedRef.current?.(hunk.hunk_id);
+          return null;
         });
-        if (!result.accepted) return result.blockedReason || "Could not apply this edit.";
-        // The accepted buffer was saved to disk, so it is the new clean baseline.
-        const saved = view.state.doc.toString();
-        savedContentRef.current = saved;
-        if (result.newEtag) setEtag(result.newEtag);
-        if (isDirtyRef.current) {
-          isDirtyRef.current = false;
-          onDirtyChangeRef.current?.(filePath, null);
-        }
-        if (result.newEtag) onSaveSuccessRef.current?.(result.newEtag, saved);
-        onHunkAcceptedRef.current?.(hunk);
-        onHunkResolvedRef.current?.(hunk.hunk_id);
-        return null;
       },
       onReject: (view, hunk) => {
         rejectProposedHunk(view, hunk.hunk_id);
         onHunkResolvedRef.current?.(hunk.hunk_id);
       },
     };
+    const isCurrentFileLocked = () =>
+      readOnlyRef.current ||
+      !contentReadyRef.current ||
+      mutatingFilesRef.current.has(
+        `${projectIdRef.current}:${normalizeFilePath(filePathRef.current)}`
+      );
     const state = EditorState.create({
-      doc: content,
+      doc: latestDocRef.current,
       extensions: [
         lineNumbers(),
         EditorView.lineWrapping,
         EditorState.transactionFilter.of((tr) =>
-          readOnlyRef.current && tr.docChanged && !programmaticLoadRef.current ? [] : tr
+          isCurrentFileLocked() &&
+          tr.docChanged &&
+          !programmaticLoadRef.current
+            ? []
+            : tr
         ),
         latex({ enableAutocomplete: false, enableLinting: false }),
         syntaxHighlighting(latexHighlightStyle),
@@ -372,8 +541,11 @@ export function LatexEditor({
         }),
         EditorView.updateListener.of((update: any) => {
           if (update.docChanged) {
-            if (readOnlyRef.current && !programmaticLoadRef.current) return;
+            if (isCurrentFileLocked() && !programmaticLoadRef.current) {
+              return;
+            }
             const nextContent = update.state.doc.toString();
+            latestDocRef.current = nextContent;
             setContent(nextContent);
             if (!programmaticLoadRef.current) {
               if (nextContent !== savedContentRef.current) {
@@ -415,8 +587,9 @@ export function LatexEditor({
     return () => {
       cancelFlash(view);
       view.destroy();
+      if (viewRef.current === view) viewRef.current = null;
     };
-  }, [filePath]);
+  }, [projectId, filePath]);
 
   // Apply a jump (scroll + select + flash) once, and only after the target file's content is loaded.
   useEffect(() => {
@@ -437,44 +610,132 @@ export function LatexEditor({
   }, [cursorLine, jumpNonce, snapToHeading, contentReady]);
 
   const handleSave = async (compileAfter = false) => {
-    if (isSaving || !contentReady || effectiveReadOnly) return;
-    setIsSaving(true);
+    const targetProjectId = projectId;
+    const targetFilePath = filePath;
+    const targetKey = `${targetProjectId}:${normalizeFilePath(targetFilePath)}`;
+    if (savingFileKey === targetKey || !contentReadyRef.current || effectiveReadOnly) return;
+    setSavingFileKey(targetKey);
+    setSaveError(null);
     try {
-      const activeCsrf = csrfToken || (typeof localStorage !== "undefined" ? localStorage.getItem("lemma_csrf_token") || "" : "");
-      const res = await fetch(`/api/projects/${projectId}/files/${filePath}`, {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": activeCsrf,
-        },
-        body: JSON.stringify({
-          content,
-          expected_etag: etag,
-        }),
-      });
-
-      if (res.status === 409) {
-        const conflictData = await res.json();
-        setConflictState({
-          currentEtag: conflictData.current_etag,
-          serverContent: conflictData.server_content,
-        });
-        return;
-      }
-
-      if (res.ok) {
-        const data = await res.json();
-        setEtag(data.etag);
-        savedContentRef.current = content;
-        if (isDirtyRef.current) {
-          isDirtyRef.current = false;
-          onDirtyChangeRef.current?.(filePath, null);
+      await enqueueFileMutation(targetProjectId, targetFilePath, async () => {
+        if (
+          !mountedRef.current ||
+          projectIdRef.current !== targetProjectId ||
+          filePathRef.current !== targetFilePath ||
+          !contentReadyRef.current ||
+          readOnlyRef.current
+        ) {
+          return;
         }
-        if (onSaveSuccess) onSaveSuccess(data.etag, content);
-        if (compileAfter && onTriggerCompile) onTriggerCompile();
-      }
+        const saveText = latestDocRef.current;
+        const activeCsrf = resolveCsrfToken(csrfTokenRef.current);
+        const { signal, cleanup } = createFetchTimeout(30000);
+        try {
+          const res = await fetch(encodeProjectFileUrl(targetProjectId, targetFilePath), {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRF-Token": activeCsrf,
+            },
+            body: JSON.stringify({
+              content: saveText,
+              expected_etag: etagRef.current,
+            }),
+            ...(signal ? { signal } : {}),
+          });
+
+          if (!mountedRef.current) return;
+          const stillCurrent =
+            projectIdRef.current === targetProjectId &&
+            filePathRef.current === targetFilePath;
+
+          if (res.status === 409) {
+            if (!stillCurrent) return;
+            const conflictData = await res.json().catch((err) => {
+              console.warn("Failed to parse 409 conflict payload:", err);
+              return null;
+            });
+            if (!mountedRef.current) return;
+            if (
+              conflictData &&
+              typeof conflictData.current_etag === "string" &&
+              typeof conflictData.server_content === "string"
+            ) {
+              setConflictState({
+                currentEtag: conflictData.current_etag,
+                serverContent: conflictData.server_content,
+              });
+            } else {
+              setSaveError("File was modified on disk (HTTP 409).");
+            }
+            return;
+          }
+
+          if (!res.ok) {
+            const detail = await readHttpErrorDetail(res, "Failed to save file");
+            console.warn("Save file failed:", res.status, detail);
+            if (mountedRef.current && stillCurrent) setSaveError(detail);
+            return;
+          }
+
+          const data = await res.json().catch((err) => {
+            console.warn("Failed to parse save JSON response:", err);
+            return null;
+          });
+          if (!mountedRef.current) return;
+          if (!stillCurrent) {
+            if (projectIdRef.current === targetProjectId) {
+              onDirtyChangeRef.current?.(targetFilePath, null);
+            }
+            return;
+          }
+          const nextEtag = data && typeof data.etag === "string" ? data.etag : null;
+          if (nextEtag) {
+            etagRef.current = nextEtag;
+            setEtag(nextEtag);
+          }
+          savedContentRef.current = saveText;
+          latestDocRef.current = saveText;
+          setContent(saveText);
+          if (viewRef.current && viewRef.current.state.doc.toString() !== saveText) {
+            programmaticLoadRef.current = true;
+            try {
+              viewRef.current.dispatch({
+                changes: { from: 0, to: viewRef.current.state.doc.length, insert: saveText },
+              });
+            } finally {
+              programmaticLoadRef.current = false;
+            }
+          }
+          if (isDirtyRef.current || draftContentRef.current != null) {
+            isDirtyRef.current = false;
+            onDirtyChangeRef.current?.(targetFilePath, null);
+          }
+          if (nextEtag && onSaveSuccessRef.current) onSaveSuccessRef.current(nextEtag, saveText);
+          if (compileAfter && onTriggerCompile) onTriggerCompile();
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.name === "AbortError"
+              ? "Timed out while saving file."
+              : err instanceof Error
+                ? err.message
+                : "Network error while saving file.";
+          console.warn("handleSave failed:", err);
+          if (
+            mountedRef.current &&
+            projectIdRef.current === targetProjectId &&
+            filePathRef.current === targetFilePath
+          ) {
+            setSaveError(msg);
+          }
+        } finally {
+          cleanup();
+        }
+      });
     } finally {
-      setIsSaving(false);
+      if (mountedRef.current) {
+        setSavingFileKey((curr) => (curr === targetKey ? null : curr));
+      }
     }
   };
 
@@ -625,6 +886,24 @@ export function LatexEditor({
         </div>
       )}
 
+      {saveError && (
+        <div
+          className="lemma-error-banner lemma-editor-save-error"
+          role="alert"
+          data-testid="editor-save-error"
+        >
+          <span>{saveError}</span>
+          <button
+            type="button"
+            className="lemma-btn lemma-btn-secondary lemma-btn-xs"
+            aria-label="Dismiss save error"
+            onClick={() => setSaveError(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       <div
         ref={editorContainerRef}
         className="lemma-cm6-host"
@@ -652,15 +931,29 @@ export function LatexEditor({
               className="lemma-btn lemma-btn-primary"
               aria-label="Reload from Disk"
               onClick={() => {
-                const srv = conflictState.serverContent;
+                const srv = normalizeLineEndings(conflictState.serverContent);
+                const nextEtag = conflictState.currentEtag;
                 setContent(srv);
-                setEtag(conflictState.currentEtag);
+                setEtag(nextEtag);
+                etagRef.current = nextEtag;
                 savedContentRef.current = srv;
-                if (viewRef.current) {
-                  viewRef.current.dispatch({
-                    changes: { from: 0, to: viewRef.current.state.doc.length, insert: srv },
-                  });
+                latestDocRef.current = srv;
+                if (isDirtyRef.current) {
+                  isDirtyRef.current = false;
+                  onDirtyChangeRef.current?.(filePath, null);
                 }
+                if (viewRef.current) {
+                  programmaticLoadRef.current = true;
+                  try {
+                    viewRef.current.dispatch({
+                      changes: { from: 0, to: viewRef.current.state.doc.length, insert: srv },
+                    });
+                  } finally {
+                    programmaticLoadRef.current = false;
+                  }
+                }
+                onSaveSuccessRef.current?.(nextEtag, srv);
+                setSaveError(null);
                 setConflictState(null);
               }}
             >
@@ -672,6 +965,7 @@ export function LatexEditor({
               aria-label="Keep Local Draft"
               onClick={() => {
                 // Adopt the latest server etag so the user can force save their draft
+                etagRef.current = conflictState.currentEtag;
                 setEtag(conflictState.currentEtag);
                 setConflictState(null);
               }}

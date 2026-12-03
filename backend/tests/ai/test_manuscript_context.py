@@ -2,6 +2,7 @@ from app.ai.manuscript_context import (
     SECTION_MAX_LINES,
     build_manuscript_context,
     extract_preamble,
+    has_valid_selection,
     overlay_active_file_outline,
     section_bounds,
     selection_span,
@@ -461,3 +462,136 @@ def test_global_sweep_prompts_route_to_file_mode_under_global_limit() -> None:
     assert ctx.mode == "file"
     assert ctx.window_start == 1
     assert "\\documentclass{imc-rai}" in ctx.window_text
+
+
+def test_unindexed_long_non_tex_file_falls_back_to_section_mode() -> None:
+    sty_lines = [f"% style line {i}" for i in range(1, 260)]
+    sty_text = "\n".join(sty_lines) + "\n"
+
+    ctx = build_manuscript_context(
+        active_path="custom.sty",
+        root_path="main.tex",
+        active_text=sty_text,
+        root_text="\\documentclass{article}\n\\usepackage{custom}\n\\begin{document}\nHi\n\\end{document}\n",
+        user_prompt="Inspect the layout macros in this style file.",
+        profile_id="writing",
+        role="writing",
+        cursor_line=15,
+        index_text="Files: main.tex (4 lines)\nSections: main.tex",
+    )
+    assert ctx.mode == "section"
+    assert ctx.window_start >= 1
+    assert "% style line 15" in ctx.window_text
+
+
+def test_manuscript_context_crlf_selection_index_gate_norm_and_nested_overlay() -> None:
+    from app.ai.manuscript_context import LONG_FILE_LINES, SHORT_FILE_LINES, _norm
+
+    assert LONG_FILE_LINES == SHORT_FILE_LINES == 200
+
+    # CRLF selection matches LF/CRLF text; whitespace-only text does not match
+    assert selection_span("a\r\nb\r\nc\r\n", {"text": "a\r\nb", "start_line": 1, "end_line": 2}) == (1, 2)
+    assert selection_span("hello\nworld\n", {"text": "   \n  ", "start_line": 1, "end_line": 2}) is None
+
+    # allow_index_only=False prevents empty window="" for single-turn callers
+    long_text = _make_tex_lines(260)
+    ctx = build_manuscript_context(
+        active_path="/./main.tex",
+        root_path="a/../main.tex",
+        active_text=long_text,
+        root_text=long_text,
+        cursor_line=120,
+        user_prompt="Improve this paragraph.",
+        index_text="# Project Index\nmain.tex (260 lines)",
+        allow_index_only=False,
+    )
+    assert ctx.mode == "section"
+    assert ctx.window_start <= 120 <= ctx.window_end
+    assert ctx.window_text != ""
+    assert _norm("/./main.tex") == _norm("a/../main.tex") == "main.tex"
+
+    # overlay_active_file_outline re-nests included children under matching headings
+    included_ch1 = OutlineNode(title="Ch 1", level="chapter", file_path="chapters/ch1.tex", line_number=1)
+    included_sub = OutlineNode(title="Sub 1", level="subsection", file_path="chapters/sub1.tex", line_number=1)
+    disk_nodes = [
+        OutlineNode(
+            title="Part One",
+            level="part",
+            file_path="main.tex",
+            line_number=1,
+            children=[
+                included_ch1,
+                OutlineNode(
+                    title="Sec A",
+                    level="section",
+                    file_path="main.tex",
+                    line_number=20,
+                    children=[included_sub],
+                ),
+            ],
+        )
+    ]
+    merged = overlay_active_file_outline(disk_nodes, "main.tex", "\\part{Part One}\n\\section{Sec A Revised}\n")
+    assert len(merged) == 1
+    assert merged[0].title == "Part One"
+    child_titles = [c.title for c in merged[0].children]
+    assert "Ch 1" in child_titles
+    assert "Sec A Revised" in child_titles
+    sec_node = next(c for c in merged[0].children if c.title == "Sec A Revised")
+    assert [sub.title for sub in sec_node.children] == ["Sub 1"]
+
+
+def test_overlay_active_file_outline_preserves_nested_non_active_children() -> None:
+    nested_subsub = OutlineNode(
+        title="SubSub 1.1.1",
+        level="subsubsection",
+        file_path="chapters/ch1.tex",
+        line_number=25,
+    )
+    nested_sub = OutlineNode(
+        title="Sec 1.1",
+        level="section",
+        file_path="chapters/ch1.tex",
+        line_number=10,
+        children=[nested_subsub],
+    )
+    included_ch1 = OutlineNode(
+        title="Ch 1",
+        level="chapter",
+        file_path="chapters/ch1.tex",
+        line_number=1,
+        children=[nested_sub],
+    )
+    disk_nodes = [
+        OutlineNode(
+            title="Part One",
+            level="part",
+            file_path="main.tex",
+            line_number=1,
+            children=[included_ch1],
+        )
+    ]
+
+    merged = overlay_active_file_outline(disk_nodes, "main.tex", "\\part{Part One}\n")
+    assert len(merged) == 1
+    assert [c.title for c in merged[0].children] == ["Ch 1"]
+    ch1 = merged[0].children[0]
+    assert [c.title for c in ch1.children] == ["Sec 1.1"]
+    assert [c.title for c in ch1.children[0].children] == ["SubSub 1.1.1"]
+
+
+def test_has_valid_selection_rejects_blank_text_with_positive_start_line() -> None:
+    doc = "First line\nSecond line\n"
+    for blank_sel in (
+        {"text": "   ", "start_line": 1, "end_line": 1},
+        {"text": "", "start_line": 2},
+        {"text": "\t\n ", "start_line": 1},
+    ):
+        assert has_valid_selection(blank_sel) is False
+        assert selection_span(doc, blank_sel) is None
+
+    assert has_valid_selection({"text": None, "start_line": 1}) is True
+    assert has_valid_selection({"start_line": 1}) is True
+    assert has_valid_selection({"text": "Second line", "start_line": 0}) is True
+    assert has_valid_selection({"text": None, "start_line": 0}) is False
+    assert has_valid_selection({"text": None, "start_line": True}) is False

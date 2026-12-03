@@ -8,17 +8,20 @@ anchor text that appears in the editable window.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from pathlib import Path
 import re
 import secrets
-from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
+
+from app.ai.apply_patch import _normalize_rel_path
 
 # Short files fit comfortably in a single turn without index routing.
 SHORT_FILE_LINES = 200
 # A manuscript chapter fits under this for global intents; above it, route to index.
 GLOBAL_FILE_MAX_LINES = 800
-# Backward-compatible alias for callers not yet migrated to the new router thresholds.
-LONG_FILE_LINES = GLOBAL_FILE_MAX_LINES
+# Backward-compatible alias kept at 200 lines so section-mode outline checks trigger after SHORT_FILE_LINES.
+LONG_FILE_LINES = SHORT_FILE_LINES
 # Lines of context on each side of a selection (~40 lines around the passage).
 SELECTION_PAD_LINES = 20
 # Cap for the cursor section when that section is itself long.
@@ -30,6 +33,7 @@ _NO_EDIT_PROFILE_IDS = frozenset({"verify_claim", "explain_math", "explain"})
 _EDIT_ROLES = frozenset(
     {"writing", "synthesis", "proofreading", "quick_action", "compile_autofix"}
 )
+_INDEXABLE_EXTENSIONS = frozenset({".tex", ".bib"})
 
 _COMMENT_RE = re.compile(r"(?<!\\)%.*$")
 _HEADING_RE = re.compile(
@@ -50,18 +54,6 @@ _HEADING_RANK = {
     "subsubsection": 4,
 }
 _MARKER_PLACEHOLDER = "[quoted block marker]"
-
-SEARCH_CONTRACT = (
-    "When proposing manuscript edits, use SEARCH/REPLACE blocks. "
-    "Copy SEARCH verbatim from the editable region. "
-    "Do not return the whole file and do not wrap the manuscript in a latex code fence.\n\n"
-    "<<<<<<< SEARCH\n"
-    "verbatim lines from the editable region\n"
-    "=======\n"
-    "replacement lines\n"
-    ">>>>>>> REPLACE\n\n"
-    "Leave any read-only preamble unchanged."
-)
 
 
 @dataclass(frozen=True)
@@ -156,35 +148,59 @@ def format_outline(nodes: list) -> str:
     return "\n".join(lines)
 
 
+def has_valid_selection(selection: dict[str, Any] | None) -> bool:
+    """Return True when selection has non-blank text or a positive integer start_line without blank text."""
+    if not isinstance(selection, dict):
+        return False
+    raw_text = selection.get("text")
+    if raw_text is not None:
+        return bool(str(raw_text).strip())
+    raw_start = selection.get("start_line")
+    if raw_start is not None and not isinstance(raw_start, bool):
+        try:
+            return int(raw_start) >= 1
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def selection_span(text: str, selection: dict | None) -> tuple[int, int] | None:
     """1-based inclusive line span for a selection, preferring lines that still contain its text."""
     if not isinstance(selection, dict):
         return None
-    lines = text.splitlines()
+    norm_text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = norm_text.splitlines()
     total = len(lines)
-    snippet = str(selection.get("text") or "")
+    raw_snippet = selection.get("text")
+    snippet = (
+        str(raw_snippet).replace("\r\n", "\n").replace("\r", "\n")
+        if raw_snippet is not None
+        else ""
+    )
+    if raw_snippet is not None and not snippet.strip():
+        return None
     raw_start = selection.get("start_line")
     raw_end = selection.get("end_line")
-    if total and raw_start:
+    if total and raw_start is not None and not isinstance(raw_start, bool):
         try:
             start = int(raw_start)
-            end = int(raw_end if raw_end is not None else start)
+            end = int(raw_end if raw_end is not None and not isinstance(raw_end, bool) else start)
         except (TypeError, ValueError):
             start = 0
             end = 0
         if 1 <= start <= total:
             end = max(start, min(end, total))
             sliced = "\n".join(lines[start - 1 : end])
-            if not snippet or snippet in sliced or snippet.strip() in sliced:
+            if raw_snippet is None or snippet in sliced or snippet.strip() in sliced:
                 return start, end
-    if snippet:
+    if snippet.strip():
         used = snippet
-        pos = text.find(used)
+        pos = norm_text.find(used)
         if pos == -1:
             used = snippet.strip()
-            pos = text.find(used) if used else -1
+            pos = norm_text.find(used) if used else -1
         if pos != -1:
-            start = text.count("\n", 0, pos) + 1
+            start = norm_text.count("\n", 0, pos) + 1
             end = start + used.count("\n")
             return start, end
     return None
@@ -283,7 +299,7 @@ def _slice(text: str, start: int, end: int) -> str:
 
 
 def _norm(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    return _normalize_rel_path(path)
 
 
 def defuse_quote_markers(text: str, markers: tuple[str, ...]) -> str:
@@ -298,21 +314,28 @@ def _quoted_block(text: str, label: str, end: str, markers: tuple[str, ...]) -> 
     return f"{label}\n{defuse_quote_markers(text, markers)}\n{end}"
 
 
-def overlay_active_file_outline(nodes: list, active_path: str, active_text: str) -> list:
-    """Use the unsaved buffer's headings for the active file. Other files stay on disk."""
-    from app.latex.outline import OutlineNode
+def _build_buffer_outline(active_norm: str, active_text: str) -> list:
+    from app.latex.outline import OutlineLevel, OutlineNode
 
-    active_norm = _norm(active_path)
+    heading_levels: dict[str, OutlineLevel] = {
+        "part": "part",
+        "chapter": "chapter",
+        "section": "section",
+        "subsection": "subsection",
+        "subsubsection": "subsubsection",
+    }
     flat: list[OutlineNode] = []
     for index, _raw, code in _iter_code_lines(active_text.splitlines()):
-        match = _OUTLINE_HEADING_RE.search(code)
+        match = _HEADING_RE.search(code)
         if match is None:
             continue
-        level = match.group("cmd")
+        level = heading_levels.get(match.group("cmd"))
+        if level is None:
+            continue
         flat.append(
             OutlineNode(
                 title=_heading_title(code, match),
-                level=level,  # type: ignore[arg-type]
+                level=level,
                 file_path=active_norm,
                 line_number=index,
             )
@@ -328,29 +351,115 @@ def overlay_active_file_outline(nodes: list, active_path: str, active_text: str)
         else:
             buffer_nodes.append(node)
         stack.append(node)
+    return buffer_nodes
 
-    inserted = False
 
-    def walk(items: list) -> list:
-        nonlocal inserted
-        result = []
+def _match_buffer_parent(
+    owner: Any,
+    flat_buffer: list[Any],
+    owner_to_buf: dict[int, Any],
+) -> Any | None:
+    if id(owner) in owner_to_buf:
+        return owner_to_buf[id(owner)]
+    # Match by exact (title, level) not yet claimed, else nearest line_number with compatible rank.
+    claimed_ids = {id(b) for b in owner_to_buf.values()}
+    for buf_node in flat_buffer:
+        if (
+            id(buf_node) not in claimed_ids
+            and buf_node.title == owner.title
+            and buf_node.level == owner.level
+        ):
+            owner_to_buf[id(owner)] = buf_node
+            return buf_node
+    for buf_node in flat_buffer:
+        if buf_node.title == owner.title and buf_node.level == owner.level:
+            owner_to_buf[id(owner)] = buf_node
+            return buf_node
+    if not flat_buffer:
+        return None
+    best = min(
+        flat_buffer,
+        key=lambda b: (abs(b.line_number - owner.line_number), b.line_number),
+    )
+    owner_to_buf[id(owner)] = best
+    return best
+
+
+def _find_compatible_ancestor(
+    candidate: Any,
+    child_rank: int,
+    parent_map: dict[int, Any | None],
+) -> Any | None:
+    cur = candidate
+    while cur is not None:
+        if _HEADING_RANK[cur.level] < child_rank:
+            return cur
+        cur = parent_map.get(id(cur))
+    return None
+
+
+def overlay_active_file_outline(nodes: list, active_path: str, active_text: str) -> list:
+    """Use the unsaved buffer's headings for the active file. Other files stay on disk."""
+    active_norm = _norm(active_path)
+    buffer_nodes = _build_buffer_outline(active_norm, active_text)
+
+    flat_buffer: list[Any] = []
+    parent_map: dict[int, Any | None] = {}
+
+    def index_buffer(items: list, parent: Any | None) -> None:
+        for bnode in items:
+            flat_buffer.append(bnode)
+            parent_map[id(bnode)] = parent
+            if bnode.children:
+                index_buffer(bnode.children, bnode)
+
+    index_buffer(buffer_nodes, None)
+
+    kept_under_active: list[tuple[Any, Any]] = []
+    insert_container: list[Any] | None = None
+    insert_index: int | None = None
+
+    def strip_active(items: list, active_owner: Any | None) -> list:
+        nonlocal insert_container, insert_index
+        result: list = []
         for node in items:
             children = list(getattr(node, "children", None) or [])
             if _norm(getattr(node, "file_path", "")) == active_norm:
-                kept_children = walk(children)
-                if not inserted:
-                    result.extend(buffer_nodes)
-                    inserted = True
-                result.extend(kept_children)
+                if insert_container is None:
+                    insert_container = result
+                    insert_index = len(result)
+                strip_active(children, node)
                 continue
             if children:
-                node.children = walk(children)
-            result.append(node)
+                node.children = strip_active(children, None)
+            if active_owner is not None:
+                kept_under_active.append((active_owner, node))
+            else:
+                result.append(node)
         return result
 
-    merged = walk(list(nodes))
-    if not inserted:
-        merged.extend(buffer_nodes)
+    merged = strip_active(list(nodes), None)
+    if insert_container is None:
+        insert_container = merged
+        insert_index = len(merged)
+
+    owner_to_buf: dict[int, Any] = {}
+    fallback_siblings: list[Any] = []
+    for owner, kept_node in kept_under_active:
+        child_rank = _HEADING_RANK[kept_node.level]
+        matched_buf = _match_buffer_parent(owner, flat_buffer, owner_to_buf)
+        target_parent = (
+            _find_compatible_ancestor(matched_buf, child_rank, parent_map)
+            if matched_buf is not None
+            else None
+        )
+        if target_parent is not None:
+            target_parent.children.append(kept_node)
+        else:
+            fallback_siblings.append(kept_node)
+
+    assert insert_index is not None
+    insert_container[insert_index:insert_index] = [*buffer_nodes, *fallback_siblings]
     return merged
 
 
@@ -371,6 +480,8 @@ def build_manuscript_context(
     profile_id: str = "",
     role: str = "",
     index_text: str = "",
+    active_indexed: bool | None = None,
+    allow_index_only: bool = True,
     short_file_lines: int = SHORT_FILE_LINES,
     global_file_max_lines: int = GLOBAL_FILE_MAX_LINES,
     long_file_lines: int | None = None,
@@ -384,6 +495,11 @@ def build_manuscript_context(
     root_norm = _norm(root_path)
     total = len(active_text.splitlines())
     span = selection_span(active_text, selection)
+    is_active_indexed = (
+        active_indexed
+        if active_indexed is not None
+        else Path(active_norm).suffix.lower() in _INDEXABLE_EXTENSIONS
+    )
 
     if span is not None:
         start, end = span
@@ -398,7 +514,7 @@ def build_manuscript_context(
     ):
         start, end = (1, total) if total else (1, 1)
         mode = "file"
-    elif index_text.strip():
+    elif allow_index_only and index_text.strip() and is_active_indexed:
         start, end = 0, 0
         mode = "index"
     else:

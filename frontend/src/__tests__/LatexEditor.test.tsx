@@ -1,6 +1,20 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { test, expect, vi } from "vitest";
 import { LatexEditor } from "../components/LatexEditor";
+import type { DiffHunkActions, ProposedHunkItem } from "../components/DiffExtension";
+
+interface DeferredVoid {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+function createDeferred(): DeferredVoid {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 test("test_show_in_pdf_invokes_forward_synctex_with_cursor_line", () => {
   const onForwardSync = vi.fn();
@@ -670,4 +684,514 @@ test("test_ctrl_f_opens_editor_find_bar_and_navigates_matches", () => {
 
   fireEvent.keyDown(input, { key: "Escape" });
   expect(screen.queryByTestId("find-bar-editor")).toBeNull();
+});
+
+test("test_save_surfaces_non_409_http_error_and_encodes_url", async () => {
+  const seenUrls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      seenUrls.push(String(url));
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ detail: "Disk quota exceeded" }),
+      };
+    })
+  );
+
+  render(
+    <LatexEditor
+      projectId="proj 1"
+      filePath="dir/note#1?v=2%.tex"
+      initialContent={"Hello\r\nWorld\r\n"}
+      initialEtag="etag-1"
+      csrfToken="tok-1"
+    />
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  const alert = await screen.findByTestId("editor-save-error");
+  expect(alert.textContent).toContain("Disk quota exceeded");
+  expect(seenUrls[0]).toBe("/api/projects/proj%201/files/dir/note%231%3Fv%3D2%25.tex");
+});
+
+test("test_crlf_initial_content_not_falsely_marked_dirty_and_normalizes_hunk_paths", async () => {
+  await withListenerCapture(async (edit) => {
+    const onDirtyChange = vi.fn();
+    render(
+      <LatexEditor
+        projectId="manuscript-2026"
+        filePath="sections/intro.tex"
+        initialContent={"Line A\r\nLine B\r\n"}
+        initialEtag="etag-1"
+        onDirtyChange={onDirtyChange}
+        proposedHunks={[
+          {
+            hunk_id: "h-norm",
+            file_path: "./sections\\intro.tex",
+            base_etag: "etag-1",
+            start_line: 1,
+            end_line: 1,
+            original_text: "Line A",
+            replacement_text: "Line A revised",
+            cite_keys: [],
+            unknown_cite_keys: [],
+            overlap_warnings: [],
+            claim_evidence: [],
+            injection_warning: false,
+          },
+        ]}
+      />
+    );
+    // CM6 normalizes CRLF -> LF; reporting the same normalized text must not mark dirty
+    edit("Line A\nLine B\n");
+    expect(onDirtyChange).not.toHaveBeenCalled();
+  });
+});
+
+test("test_onAccept_blocks_when_content_not_ready_and_serializes_concurrent_accepts", async () => {
+  const { diffHunkActions } = await import("../components/DiffExtension");
+  const { EditorView } = await import("@codemirror/view");
+  const actionsCapture: DiffHunkActions[] = [];
+  const diffActionsFacet = diffHunkActions as unknown as {
+    of: (val: DiffHunkActions) => unknown;
+  };
+  const originalOf = diffActionsFacet.of;
+  diffActionsFacet.of = (val: DiffHunkActions) => {
+    actionsCapture.push(val);
+    return originalOf(val);
+  };
+
+  try {
+    let putCounter = 0;
+    const expectedEtagsSent: Array<string | null> = [];
+    const putGates: DeferredVoid[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as { expected_etag?: string }) : {};
+        expectedEtagsSent.push(body.expected_etag ?? null);
+        const gate = createDeferred();
+        putGates.push(gate);
+        await gate.promise;
+        putCounter += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ etag: `etag-v${putCounter + 1}` }),
+        };
+      })
+    );
+
+    const h1: ProposedHunkItem = {
+      hunk_id: "h-seq-1",
+      file_path: "main.tex",
+      base_etag: "etag-v1",
+      start_line: 1,
+      end_line: 1,
+      original_text: "Line 1",
+      replacement_text: "Line 1 edited",
+      cite_keys: [],
+      unknown_cite_keys: [],
+      overlap_warnings: [],
+      claim_evidence: [],
+      injection_warning: false,
+    };
+    const h2: ProposedHunkItem = {
+      hunk_id: "h-seq-2",
+      file_path: "main.tex",
+      base_etag: "etag-v1",
+      start_line: 2,
+      end_line: 2,
+      original_text: "Line 2",
+      replacement_text: "Line 2 edited",
+      cite_keys: [],
+      unknown_cite_keys: [],
+      overlap_warnings: [],
+      claim_evidence: [],
+      injection_warning: false,
+    };
+
+    const viewCapture: InstanceType<typeof EditorView>[] = [];
+    const editorViewProto = EditorView.prototype as unknown as {
+      dispatch: (tr: unknown) => unknown;
+    };
+    const origDispatch = editorViewProto.dispatch;
+    editorViewProto.dispatch = function (tr: unknown) {
+      viewCapture.push(this as InstanceType<typeof EditorView>);
+      return origDispatch.call(this, tr);
+    };
+
+    try {
+      const rendered = render(
+        <LatexEditor
+          projectId="proj-1"
+          filePath="main.tex"
+          contentFilePath="other.tex"
+          initialContent={"Line 1\nLine 2\n"}
+          initialEtag="etag-v1"
+          proposedHunks={[h1, h2]}
+        />
+      );
+      const viewInst = viewCapture[viewCapture.length - 1];
+      const actions = actionsCapture[actionsCapture.length - 1];
+
+      // Blocked while !contentReady
+      const notReadyMsg = await actions.onAccept!(viewInst, h1, {
+        allowUnknownCitations: false,
+        rejectedCiteKeys: [],
+      });
+      expect(notReadyMsg).toMatch(/still loading/i);
+
+      rendered.rerender(
+        <LatexEditor
+          projectId="proj-1"
+          filePath="main.tex"
+          contentFilePath="main.tex"
+          initialContent={"Line 1\nLine 2\n"}
+          initialEtag="etag-v1"
+          proposedHunks={[h1, h2]}
+        />
+      );
+
+      const latestActions = actionsCapture[actionsCapture.length - 1];
+      const p1 = latestActions.onAccept!(viewInst, h1, {
+        allowUnknownCitations: false,
+        rejectedCiteKeys: [],
+      });
+      const p2 = latestActions.onAccept!(viewInst, h2, {
+        allowUnknownCitations: false,
+        rejectedCiteKeys: [],
+      });
+
+      await waitFor(() => {
+        expect(putGates.length).toBe(1);
+      });
+      // Second PUT must stay queued until first finishes
+      expect(expectedEtagsSent).toEqual(["etag-v1"]);
+
+      putGates[0].resolve();
+      await waitFor(() => {
+        expect(putGates.length).toBe(2);
+      });
+      expect(expectedEtagsSent).toEqual(["etag-v1", "etag-v2"]);
+
+      putGates[1].resolve();
+      const [err1, err2] = await Promise.all([p1, p2]);
+
+      expect(err1).toBeNull();
+      expect(err2).toBeNull();
+      expect(viewInst.state.doc.toString()).toBe("Line 1 edited\nLine 2 edited\n");
+    } finally {
+      editorViewProto.dispatch = origDispatch;
+    }
+  } finally {
+    diffActionsFacet.of = originalOf;
+  }
+});
+
+test("test_unmount_during_in_flight_accept_never_fires_callbacks", async () => {
+  const { diffHunkActions } = await import("../components/DiffExtension");
+  const { EditorView } = await import("@codemirror/view");
+  const actionsCapture: DiffHunkActions[] = [];
+  const diffActionsFacet = diffHunkActions as unknown as {
+    of: (val: DiffHunkActions) => unknown;
+  };
+  const originalOf = diffActionsFacet.of;
+  diffActionsFacet.of = (val: DiffHunkActions) => {
+    actionsCapture.push(val);
+    return originalOf(val);
+  };
+
+  const viewCapture: InstanceType<typeof EditorView>[] = [];
+  const editorViewProto = EditorView.prototype as unknown as {
+    dispatch: (tr: unknown) => unknown;
+  };
+  const origDispatch = editorViewProto.dispatch;
+  editorViewProto.dispatch = function (tr: unknown) {
+    viewCapture.push(this as InstanceType<typeof EditorView>);
+    return origDispatch.call(this, tr);
+  };
+
+  try {
+    const putGate = createDeferred();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        await putGate.promise;
+        return { ok: true, status: 200, json: async () => ({ etag: "etag-v2" }) };
+      })
+    );
+
+    const onSaveSuccess = vi.fn();
+    const onDirtyChange = vi.fn();
+    const hunk: ProposedHunkItem = {
+      hunk_id: "h-unmount",
+      file_path: "main.tex",
+      base_etag: "etag-v1",
+      start_line: 1,
+      end_line: 1,
+      original_text: "old",
+      replacement_text: "new",
+      cite_keys: [],
+      unknown_cite_keys: [],
+      overlap_warnings: [],
+      claim_evidence: [],
+      injection_warning: false,
+    };
+
+    const rendered = render(
+      <LatexEditor
+        projectId="proj-1"
+        filePath="main.tex"
+        initialContent="old"
+        initialEtag="etag-v1"
+        draftContent="old"
+        proposedHunks={[hunk]}
+        onSaveSuccess={onSaveSuccess}
+        onDirtyChange={onDirtyChange}
+      />
+    );
+    const viewInst = viewCapture[viewCapture.length - 1];
+    const actions = actionsCapture[actionsCapture.length - 1];
+
+    const acceptPromise = actions.onAccept!(viewInst, hunk, {
+      allowUnknownCitations: false,
+      rejectedCiteKeys: [],
+    });
+
+    await waitFor(() => {
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    rendered.unmount();
+    putGate.resolve();
+    await acceptPromise;
+
+    expect(onSaveSuccess).not.toHaveBeenCalled();
+    expect(onDirtyChange).not.toHaveBeenCalled();
+  } finally {
+    editorViewProto.dispatch = origDispatch;
+    diffActionsFacet.of = originalOf;
+  }
+});
+
+test("test_sync_switch_uses_latest_doc_ref_blocks_unready_edits_and_per_file_mutation_lock", async () => {
+  await withListenerCapture(async (edit) => {
+    const h = await captureFlashView();
+    try {
+      const onDirtyChange = vi.fn();
+      const putGate = createDeferred();
+      const savedUrls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string) => {
+          savedUrls.push(String(url));
+          if (String(url).endsWith("/a.tex")) {
+            await putGate.promise;
+            return { ok: true, status: 200, json: async () => ({ etag: "etag-a2" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ etag: "etag-b2" }) };
+        })
+      );
+
+      // 1. Synchronous file switch (contentReady === true) creates EditorView with new file's text
+      const rendered = render(
+        <LatexEditor
+          projectId="proj-1"
+          filePath="a.tex"
+          contentFilePath="a.tex"
+          initialContent="content A"
+          initialEtag="etag-a1"
+          onDirtyChange={onDirtyChange}
+        />
+      );
+      expect(h.doc()).toBe("content A");
+
+      // Start Save on a.tex so a.tex is mutating
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => {
+        expect(savedUrls).toEqual(["/api/projects/proj-1/files/a.tex"]);
+      });
+
+      // Switch synchronously to b.tex while a.tex PUT is still in flight
+      rendered.rerender(
+        <LatexEditor
+          projectId="proj-1"
+          filePath="b.tex"
+          contentFilePath="b.tex"
+          initialContent="content B"
+          initialEtag="etag-b1"
+          onDirtyChange={onDirtyChange}
+        />
+      );
+      expect(h.doc()).toBe("content B");
+
+      // Per-file lock: typing and saving in b.tex is NOT blocked by a.tex's in-flight PUT
+      edit("edited B");
+      expect(onDirtyChange).toHaveBeenCalledWith("b.tex", "edited B");
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => {
+        expect(savedUrls).toContain("/api/projects/proj-1/files/b.tex");
+      });
+
+      // Switch to c.tex BEFORE c.tex content arrives (!contentReady) -> edits must be blocked
+      onDirtyChange.mockClear();
+      rendered.rerender(
+        <LatexEditor
+          projectId="proj-1"
+          filePath="c.tex"
+          contentFilePath="b.tex"
+          initialContent="content B"
+          initialEtag="etag-b2"
+          onDirtyChange={onDirtyChange}
+        />
+      );
+      edit("stale B leaked into c.tex");
+      expect(onDirtyChange).not.toHaveBeenCalled();
+
+      putGate.resolve();
+    } finally {
+      h.restore();
+    }
+  });
+});
+
+test("test_fast_round_trip_during_onAccept_syncs_restored_view_and_409_opens_conflict_modal", async () => {
+  const { diffHunkActions } = await import("../components/DiffExtension");
+  const { EditorView } = await import("@codemirror/view");
+  const actionsCapture: DiffHunkActions[] = [];
+  const diffActionsFacet = diffHunkActions as unknown as {
+    of: (val: DiffHunkActions) => unknown;
+  };
+  const originalOf = diffActionsFacet.of;
+  diffActionsFacet.of = (val: DiffHunkActions) => {
+    actionsCapture.push(val);
+    return originalOf(val);
+  };
+
+  const viewCapture: InstanceType<typeof EditorView>[] = [];
+  const editorViewProto = EditorView.prototype as unknown as {
+    dispatch: (tr: unknown) => unknown;
+  };
+  const origDispatch = editorViewProto.dispatch;
+  editorViewProto.dispatch = function (tr: unknown) {
+    viewCapture.push(this as InstanceType<typeof EditorView>);
+    return origDispatch.call(this, tr);
+  };
+
+  try {
+    const putGate = createDeferred();
+    let putCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        putCall += 1;
+        if (putCall === 1) {
+          await putGate.promise;
+          return { ok: true, status: 200, json: async () => ({ etag: "etag-a2" }) };
+        }
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: "Conflict",
+            current_etag: "etag-a3",
+            server_content: "server A3",
+          }),
+        };
+      })
+    );
+
+    const onSaveSuccess = vi.fn();
+    const h1: ProposedHunkItem = {
+      hunk_id: "h-rt-1",
+      file_path: "a.tex",
+      base_etag: "etag-a1",
+      start_line: 1,
+      end_line: 1,
+      original_text: "old A",
+      replacement_text: "new A",
+      cite_keys: [],
+      unknown_cite_keys: [],
+      overlap_warnings: [],
+      claim_evidence: [],
+      injection_warning: false,
+    };
+    const h2: ProposedHunkItem = {
+      ...h1,
+      hunk_id: "h-rt-2",
+      original_text: "new A",
+      replacement_text: "newer A",
+    };
+
+    const rendered = render(
+      <LatexEditor
+        projectId="proj-1"
+        filePath="a.tex"
+        contentFilePath="a.tex"
+        initialContent="old A"
+        initialEtag="etag-a1"
+        proposedHunks={[h1, h2]}
+        onSaveSuccess={onSaveSuccess}
+      />
+    );
+    const viewA1 = viewCapture[viewCapture.length - 1];
+    const actionsA1 = actionsCapture[actionsCapture.length - 1];
+
+    const pAccept = actionsA1.onAccept!(viewA1, h1, {
+      allowUnknownCitations: false,
+      rejectedCiteKeys: [],
+    });
+    await waitFor(() => {
+      expect(putCall).toBe(1);
+    });
+
+    // Switch A -> B -> A while PUT for A is in flight (recreates EditorView as viewA2)
+    rendered.rerender(
+      <LatexEditor
+        projectId="proj-1"
+        filePath="b.tex"
+        contentFilePath="b.tex"
+        initialContent="content B"
+        initialEtag="etag-b1"
+        proposedHunks={[h1, h2]}
+        onSaveSuccess={onSaveSuccess}
+      />
+    );
+    rendered.rerender(
+      <LatexEditor
+        projectId="proj-1"
+        filePath="a.tex"
+        contentFilePath="a.tex"
+        initialContent="old A"
+        initialEtag="etag-a1"
+        proposedHunks={[h1, h2]}
+        onSaveSuccess={onSaveSuccess}
+      />
+    );
+    const viewA2 = viewCapture[viewCapture.length - 1];
+    const actionsA2 = actionsCapture[actionsCapture.length - 1];
+    expect(viewA2).not.toBe(viewA1);
+
+    putGate.resolve();
+    const err = await pAccept;
+    expect(err).toBeNull();
+    expect(viewA2.state.doc.toString()).toBe("new A");
+    expect(onSaveSuccess).toHaveBeenCalledWith("etag-a2", "new A");
+
+    // Accepting h2 hits HTTP 409 -> opens ETag Conflict modal
+    const conflictErr = await actionsA2.onAccept!(viewA2, h2, {
+      allowUnknownCitations: false,
+      rejectedCiteKeys: [],
+    });
+    expect(conflictErr).toMatch(/ETag conflict/i);
+    const conflictModal = await screen.findByRole("dialog", { name: /ETag Conflict/i });
+    expect(conflictModal).toBeInTheDocument();
+  } finally {
+    editorViewProto.dispatch = origDispatch;
+    diffActionsFacet.of = originalOf;
+  }
 });

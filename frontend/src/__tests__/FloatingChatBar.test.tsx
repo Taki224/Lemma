@@ -5,7 +5,12 @@ import { test, expect, vi, afterEach } from "vitest";
 afterEach(() => {
   cleanup();
 });
-import { FloatingChatBar, SanitizedMarkdown, type ChatContextEntry } from "../components/FloatingChatBar";
+import {
+  FloatingChatBar,
+  SanitizedMarkdown,
+  matchEditToHunk,
+  type ChatContextEntry,
+} from "../components/FloatingChatBar";
 import { EnabledModelsContext, type EnabledModelInfo } from "../context/EnabledModelsContext";
 import type { AgentRunController } from "../hooks/useAgentRun";
 
@@ -1342,6 +1347,440 @@ test("test_renders_project_index_context_pill", async () => {
     expect(screen.getByTestId("chat-status-line").textContent).toContain(
       "Reading project index"
     );
+  } finally {
+    global.fetch = originalFetch;
+    bubbleHarness();
+  }
+});
+
+test("test_skipped_edit_block_omits_review_hint_and_apply_patch_renders_card_and_preserves_reply_on_fast_followup", async () => {
+  bubbleHarness();
+  const originalFetch = global.fetch;
+
+  const skippedContent = [
+    "Here is a suggestion:",
+    "<<<<<<< SEARCH",
+    "old text",
+    "=======",
+    "new text",
+    ">>>>>>> REPLACE",
+  ].join("\n");
+
+  const applyPatchHunk = {
+    hunk_id: "h-patch-1",
+    file_path: "sections/intro.tex",
+    base_etag: "etag-1",
+    start_line: 3,
+    end_line: 3,
+    original_text: "Original line",
+    replacement_text: "Updated line",
+    cite_keys: [],
+    unknown_cite_keys: [],
+    overlap_warnings: [],
+    claim_evidence: [],
+    injection_warning: false,
+  };
+
+  let messagesFetchAborted = false;
+  global.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/projects/p1/chats/c1/messages") {
+      if (init?.signal) {
+        init.signal.addEventListener("abort", () => {
+          messagesFetchAborted = true;
+        });
+      }
+      return jsonResponse({
+        messages: [
+          { role: "assistant", content: skippedContent, hunks: [] },
+          { role: "assistant", content: "Applied patch cleanly.", hunks: [applyPatchHunk] },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as any;
+
+  const baseController: AgentRunController = {
+    activeRun: null,
+    pendingHunksByChat: {},
+    errorByChat: {},
+    lastFinishedRun: null,
+    startRun: async () => ({ ok: true }),
+    stopRun: async () => {},
+    clearChatHunks: () => {},
+    resolveChatHunk: () => {},
+  };
+
+  try {
+    const { rerender } = render(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar projectId="p1" chatId="c1" agentRun={baseController} csrfToken="prop-csrf" />
+      )
+    );
+
+    await waitFor(() => {
+      const cards = screen.getAllByTestId("chat-edit-card");
+      expect(cards.length).toBe(2);
+      expect(cards[0].textContent).toContain("Not applied");
+      expect(cards[0].textContent).not.toContain("Review in editor");
+      expect(cards[1].textContent).toContain("sections/intro.tex");
+      expect(cards[1].textContent).toContain("Review in editor");
+    });
+
+    // Simulate run finishing and immediate follow-up starting right away (cancelling /messages fetch)
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c1"
+          agentRun={{
+            ...baseController,
+            activeRun: {
+              runId: "run-1",
+              projectId: "p1",
+              chatId: "c1",
+              profileId: "writing",
+              status: "running",
+              userPrompt: "Turn 1",
+              lines: [],
+            },
+          }}
+        />
+      )
+    );
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c1"
+          agentRun={{
+            ...baseController,
+            activeRun: null,
+            lastFinishedRun: {
+              runId: "run-1",
+              projectId: "p1",
+              chatId: "c1",
+              status: "completed",
+              reply: "Turn 1 reply must survive fast follow-up.",
+              hunks: [],
+            },
+          }}
+        />
+      )
+    );
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c1"
+          agentRun={{
+            ...baseController,
+            activeRun: {
+              runId: "run-2",
+              projectId: "p1",
+              chatId: "c1",
+              profileId: "writing",
+              status: "running",
+              userPrompt: "Turn 2",
+              lines: [],
+            },
+            lastFinishedRun: {
+              runId: "run-1",
+              projectId: "p1",
+              chatId: "c1",
+              status: "completed",
+              reply: "Turn 1 reply must survive fast follow-up.",
+              hunks: [],
+            },
+          }}
+        />
+      )
+    );
+
+    expect(screen.getByText("Turn 1 reply must survive fast follow-up.")).toBeTruthy();
+    expect(messagesFetchAborted).toBe(true);
+  } finally {
+    global.fetch = originalFetch;
+    bubbleHarness();
+  }
+});
+
+test("test_fuzzy_ellipsis_edit_blocks_match_hunks_without_duplication_and_exact_wins_priority", async () => {
+  bubbleHarness();
+  const originalFetch = global.fetch;
+
+  const replyWithEllipsis = [
+    "Updated via ellipsis:",
+    "<<<<<<< SEARCH",
+    "Line 1",
+    "...",
+    "Line 3",
+    "=======",
+    "Line 1 revised",
+    "Line 2 revised",
+    "Line 3 revised",
+    ">>>>>>> REPLACE",
+  ].join("\n");
+
+  const replyWithSkippedSameRepl = [
+    "Two blocks sharing replacement:",
+    "<<<<<<< SEARCH",
+    "missing original",
+    "=======",
+    "Shared replacement",
+    ">>>>>>> REPLACE",
+    "<<<<<<< SEARCH",
+    "exact original",
+    "=======",
+    "Shared replacement",
+    ">>>>>>> REPLACE",
+  ].join("\n");
+
+  const expandedHunk = {
+    hunk_id: "h-ellipsis",
+    file_path: "main.tex",
+    base_etag: "etag-1",
+    start_line: 1,
+    end_line: 3,
+    original_text: "Line 1\nLine 2\nLine 3",
+    replacement_text: "Line 1 revised\nLine 2 revised\nLine 3 revised",
+    cite_keys: [],
+    unknown_cite_keys: [],
+    overlap_warnings: [],
+    claim_evidence: [],
+    injection_warning: false,
+  };
+  const exactHunk = {
+    ...expandedHunk,
+    hunk_id: "h-exact",
+    original_text: "exact original",
+    replacement_text: "Shared replacement",
+  };
+
+  // Unit assertion on exported matchEditToHunk
+  const used = new Set<number>();
+  const direct = matchEditToHunk(
+    { search: "Line 1\n...\nLine 3", replace: "Line 1 revised\nLine 2 revised\nLine 3 revised" },
+    [expandedHunk],
+    used
+  );
+  expect(direct?.hunk_id).toBe("h-ellipsis");
+
+  global.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === "/api/projects/p1/chats/c1/messages") {
+      return jsonResponse({
+        messages: [
+          { role: "assistant", content: replyWithEllipsis, hunks: [expandedHunk] },
+          { role: "assistant", content: replyWithSkippedSameRepl, hunks: [exactHunk] },
+        ],
+      });
+    }
+    throw new Error(`Unexpected fetch: ${String(input)}`);
+  }) as unknown as typeof fetch;
+
+  const baseController: AgentRunController = {
+    activeRun: null,
+    pendingHunksByChat: {},
+    errorByChat: {},
+    lastFinishedRun: null,
+    startRun: async () => ({ ok: true }),
+    stopRun: async () => {},
+    clearChatHunks: () => {},
+    resolveChatHunk: () => {},
+  };
+
+  try {
+    render(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar projectId="p1" chatId="c1" agentRun={baseController} />
+      )
+    );
+
+    await waitFor(() => {
+      const cards = screen.getAllByTestId("chat-edit-card");
+      // 1 from replyWithEllipsis (not duplicated!) + 2 from replyWithSkippedSameRepl (first skipped, second applied)
+      expect(cards.length).toBe(3);
+      expect(cards[0].textContent).toContain("Review in editor");
+      expect(cards[0].textContent).not.toContain("Not applied");
+      expect(cards[1].textContent).toContain("Not applied");
+      expect(cards[2].textContent).toContain("Review in editor");
+    });
+  } finally {
+    global.fetch = originalFetch;
+    bubbleHarness();
+  }
+});
+
+test("test_stopped_run_skips_messages_overwrite_and_transcript_error_shows_alert", async () => {
+  bubbleHarness();
+  const originalFetch = global.fetch;
+  let messagesFetchCount = 0;
+
+  global.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === "/api/projects/p1/chats/c_stop/messages") {
+      messagesFetchCount += 1;
+      return jsonResponse({
+        messages: [{ role: "user", content: "Older persisted turn" }],
+      });
+    }
+    if (url === "/api/projects/p1/chats/c_err/messages") {
+      return jsonResponse({ detail: "Transcript unavailable" }, 500);
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as unknown as typeof fetch;
+
+  const baseController: AgentRunController = {
+    activeRun: null,
+    pendingHunksByChat: {},
+    errorByChat: {},
+    lastFinishedRun: null,
+    startRun: async () => ({ ok: true }),
+    stopRun: async () => {},
+    clearChatHunks: () => {},
+    resolveChatHunk: () => {},
+  };
+
+  try {
+    const { rerender } = render(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c_stop"
+          agentRun={{
+            ...baseController,
+            activeRun: {
+              runId: "run-stop-x",
+              projectId: "p1",
+              chatId: "c_stop",
+              profileId: "writing",
+              status: "running",
+              userPrompt: "Stopped turn before DB persist",
+              lines: [{ messageId: "s-stop", content: "Analyzing manuscript" }],
+            },
+          }}
+        />
+      )
+    );
+
+    await waitFor(() => {
+      expect(messagesFetchCount).toBe(1);
+    });
+
+    // Transition to stopped: must NOT re-fetch /messages and erase the stopped turn
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c_stop"
+          agentRun={{
+            ...baseController,
+            activeRun: null,
+            lastFinishedRun: {
+              runId: "run-stop-x",
+              projectId: "p1",
+              chatId: "c_stop",
+              status: "stopped",
+            },
+          }}
+        />
+      )
+    );
+
+    expect(screen.getByText("Stopped turn before DB persist")).toBeTruthy();
+    expect(screen.getByText("Analyzing manuscript")).toBeTruthy();
+    expect(messagesFetchCount).toBe(1);
+
+    // Switching to c_err where /messages fails surfaces an alert banner
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar projectId="p1" chatId="c_err" agentRun={baseController} />
+      )
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Transcript unavailable");
+    });
+  } finally {
+    global.fetch = originalFetch;
+    bubbleHarness();
+  }
+});
+
+test("surfaces activeRunCheckError in chat error banner and handles dismissal and local hook failures", async () => {
+  bubbleHarness();
+  const originalFetch = global.fetch;
+
+  const baseController: AgentRunController = {
+    activeRun: null,
+    pendingHunksByChat: {},
+    errorByChat: {},
+    activeRunCheckError: "Active run check down",
+    lastFinishedRun: null,
+    startRun: async () => ({ ok: true }),
+    stopRun: async () => {},
+    clearChatHunks: () => {},
+    resolveChatHunk: () => {},
+  };
+
+  try {
+    const { rerender, unmount } = render(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar projectId="p1" chatId="c1" agentRun={baseController} />
+      )
+    );
+
+    expect(screen.getByTestId("chat-error-banner").textContent).toContain("Active run check down");
+
+    // Dismissing hides the activeRunCheckError banner
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(screen.queryByTestId("chat-error-banner")).toBeNull();
+
+    // Clearing and re-raising the same error shows the banner again
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar
+          projectId="p1"
+          chatId="c1"
+          agentRun={{ ...baseController, activeRunCheckError: null }}
+        />
+      )
+    );
+    rerender(
+      withModels(
+        [makeModel("a/model", "Model A")],
+        <FloatingChatBar projectId="p1" chatId="c1" agentRun={baseController} />
+      )
+    );
+    expect(screen.getByTestId("chat-error-banner").textContent).toContain("Active run check down");
+
+    unmount();
+
+    // Uncontrolled local useAgentRun surfaces GET /api/ai/runs/active failures
+    global.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/ai/runs/active") {
+        return jsonResponse({ detail: "Runs service unavailable" }, 503);
+      }
+      throw new Error(`Unexpected fetch: ${String(input)}`);
+    }) as unknown as typeof fetch;
+
+    render(
+      withModels([makeModel("a/model", "Model A")], <FloatingChatBar projectId="p1" />)
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-error-banner").textContent).toContain(
+        "Runs service unavailable"
+      );
+    });
   } finally {
     global.fetch = originalFetch;
     bubbleHarness();

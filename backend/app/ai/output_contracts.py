@@ -19,9 +19,10 @@ _SEARCH_REPLACE_FORMAT = (
 
 CHAT_EDIT_CONTRACT = (
     _SEARCH_REPLACE_FORMAT
-    + "- Copy SEARCH text character-for-character from the active file, including whitespace "
-    "and % comments. Include only the lines you change plus enough neighbouring lines to "
-    "make the match unique.\n"
+    + "- Copy SEARCH text character-for-character from the editable region or active-file "
+    "excerpt shown in context, including whitespace and % comments. Include only the lines "
+    "you change plus enough neighbouring lines to make the match unique. Leave read-only "
+    "reference files unchanged.\n"
     "- Use one block per separate change. Never wrap blocks in code fences.\n"
     "- Write explanations outside the blocks. If no edit is needed, reply without any block."
 )
