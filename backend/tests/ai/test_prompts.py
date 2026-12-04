@@ -105,6 +105,7 @@ def test_invalid_yaml_retains_last_valid_config_and_reports_line_number(
 
 
 _PRESERVATION_MARKER = "Keep every \\label, \\ref and \\cite key"
+_CLARITY_MARKER = "Write plain, direct academic prose focused on what the section needs"
 _GROUNDING_MARKER = "Never invent citation keys"
 _UNTRUSTED_MARKER = "<untrusted_source_excerpt>"
 _SEVERITY_MARKER = (
@@ -192,6 +193,13 @@ def test_seeded_yaml_round_trips_new_defaults(tmp_path: Path) -> None:
 
     state = PromptsManager(prompts_path=prompts_path).load_or_fallback()
     assert state.profiles == DEFAULT_PROFILES
+
+
+def test_prose_writing_defaults_include_academic_clarity_rules() -> None:
+    prose_ids = ("writing", "synthesis", "formal_tone", "tighten")
+    for pid in prose_ids:
+        assert _CLARITY_MARKER in DEFAULT_PROFILES[pid].system_prompt, pid
+    assert "overcomplicated phrasing" in DEFAULT_PROFILES["structure_editor"].system_prompt
 
 
 def test_reviewer_defaults_define_major_minor_nit() -> None:
