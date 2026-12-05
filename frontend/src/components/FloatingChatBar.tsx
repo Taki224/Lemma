@@ -571,9 +571,14 @@ export function FloatingChatBar({
   } | null>(null);
   const [loggingDisclosure, setLoggingDisclosure] = useState<boolean>(false);
   const [disclosureLoggedNotice, setDisclosureLoggedNotice] = useState<boolean>(false);
+  const [privacyBannerDismissed, setPrivacyBannerDismissed] = useState<boolean>(false);
 
   const selectedModelInfo = models.find((m) => m.id === selectedModel) ?? null;
   const isLocalModel = selectedModelInfo?.provider === "local";
+
+  useEffect(() => {
+    setPrivacyBannerDismissed(false);
+  }, [projectId, selectedModel, academicIntegrityMode]);
   const academicIntegrityModeRef = useRef(academicIntegrityMode);
   academicIntegrityModeRef.current = academicIntegrityMode;
   const selectedModelRef = useRef(selectedModel);
@@ -1605,12 +1610,18 @@ export function FloatingChatBar({
           </div>
         )}
 
-        {academicIntegrityMode && pendingDisclosure && (
-          <div
-            className={`lemma-integrity-banner tier-${pendingDisclosure.assessment.tier}`}
-            role="status"
-            data-testid="chat-disclosure-banner"
-          >
+        {(academicIntegrityMode &&
+          (pendingDisclosure ||
+            (!isLocalModel &&
+              !privacyBannerDismissed &&
+              (attachments.length > 0 || references.length > 0 || promptText.length >= 1500)))) && (
+          <div className="lemma-chat-integrity-banners" data-testid="chat-integrity-banners">
+            {pendingDisclosure && (
+              <div
+                className={`lemma-integrity-banner tier-${pendingDisclosure.assessment.tier}`}
+                role="status"
+                data-testid="chat-disclosure-banner"
+              >
             <div className="lemma-integrity-banner-body">
               <strong>
                 {pendingDisclosure.assessment.tier === 3
@@ -1695,24 +1706,36 @@ export function FloatingChatBar({
               </button>
             </div>
           </div>
-        )}
+            )}
 
-        {academicIntegrityMode &&
-          !isLocalModel &&
-          (attachments.length > 0 || references.length > 0 || promptText.length >= 1500) && (
-            <div
-              className="lemma-integrity-banner tier-privacy"
-              role="note"
-              data-testid="chat-privacy-banner"
-            >
-              <div className="lemma-integrity-banner-body">
-                <strong>Privacy Check:</strong> Using external cloud model (
-                <code>{selectedModelInfo?.name || selectedModel || "OpenRouter"}</code>). Ensure no
-                unpublished manuscripts under review, personal human-subject data, or confidential
-                information are sent.
-              </div>
-            </div>
-          )}
+            {!isLocalModel &&
+              !privacyBannerDismissed &&
+              (attachments.length > 0 || references.length > 0 || promptText.length >= 1500) && (
+                <div
+                  className="lemma-integrity-banner tier-privacy"
+                  role="note"
+                  data-testid="chat-privacy-banner"
+                >
+                  <div className="lemma-integrity-banner-body">
+                    <strong>Privacy Check:</strong> Using external cloud model (
+                    <code>{selectedModelInfo?.name || selectedModel || "OpenRouter"}</code>). Ensure no
+                    unpublished manuscripts under review, personal human-subject data, or confidential
+                    information are sent.
+                  </div>
+                  <div className="lemma-integrity-banner-actions">
+                    <button
+                      type="button"
+                      className="lemma-btn lemma-btn-secondary lemma-btn-xs"
+                      aria-label="Dismiss privacy check"
+                      onClick={() => setPrivacyBannerDismissed(true)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+          </div>
+        )}
 
         <form
           id="chat-prompt-form"

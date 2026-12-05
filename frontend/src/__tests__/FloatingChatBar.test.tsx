@@ -1786,3 +1786,78 @@ test("surfaces activeRunCheckError in chat error banner and handles dismissal an
     bubbleHarness();
   }
 });
+
+test("academic integrity privacy check and disclosure banners render in dedicated banner container and can be dismissed", async () => {
+  const models = [
+    makeModel("google/gemini-4-neon", "Google: Gemini 4 Neon"),
+    makeModel("anthropic/claude-sonnet", "Anthropic: Claude Sonnet"),
+  ];
+  const baseController: AgentRunController = {
+    activeRun: null,
+    activeRunCheckError: null,
+    pendingHunksByChat: {},
+    errorByChat: {},
+    startRun: async () => {
+      throw new Error("not used");
+    },
+    stopRun: async () => {},
+    clearChatHunks: () => {},
+    resolveChatHunk: () => {},
+  };
+
+  const { rerender } = render(
+    withModels(
+      models,
+      <FloatingChatBar
+        projectId="p1"
+        chatId="c1"
+        academicIntegrityMode={true}
+        agentRun={baseController}
+      />
+    )
+  );
+
+  // Trigger the privacy check banner via a >= 1500 char prompt
+  const promptInput = screen.getByLabelText(/Ask Lemma/i);
+  fireEvent.change(promptInput, { target: { value: "a".repeat(1500) } });
+
+  const container = screen.getByTestId("chat-integrity-banners");
+  const privacyBanner = screen.getByTestId("chat-privacy-banner");
+  expect(container.querySelector('[data-testid="chat-privacy-banner"]')).not.toBeNull();
+  expect(privacyBanner.textContent).toContain("Privacy Check:");
+  expect(privacyBanner.textContent).toContain("Google: Gemini 4 Neon");
+
+  // Dismiss closes the privacy check banner
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss privacy check" }));
+  expect(screen.queryByTestId("chat-privacy-banner")).toBeNull();
+  expect(screen.queryByTestId("chat-integrity-banners")).toBeNull();
+
+  // Further typing does not reopen the dismissed privacy banner
+  fireEvent.change(promptInput, { target: { value: "a".repeat(1600) } });
+  expect(screen.queryByTestId("chat-privacy-banner")).toBeNull();
+
+  // Switching to another external cloud model resets dismissal
+  const modelSelect = screen.getByLabelText(/OpenRouter Model/i);
+  fireEvent.change(modelSelect, { target: { value: "anthropic/claude-sonnet" } });
+  const reopenedBanner = screen.getByTestId("chat-privacy-banner");
+  expect(reopenedBanner.textContent).toContain("Anthropic: Claude Sonnet");
+
+  // Switching projects also resets dismissal
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss privacy check" }));
+  expect(screen.queryByTestId("chat-privacy-banner")).toBeNull();
+  rerender(
+    withModels(
+      models,
+      <FloatingChatBar
+        projectId="p2"
+        chatId="c2"
+        academicIntegrityMode={true}
+        agentRun={baseController}
+      />
+    )
+  );
+  fireEvent.change(screen.getByLabelText(/Ask Lemma/i), {
+    target: { value: "b".repeat(1500) },
+  });
+  expect(screen.queryByTestId("chat-privacy-banner")).not.toBeNull();
+});
