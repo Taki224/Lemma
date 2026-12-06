@@ -13,6 +13,7 @@ from app.ai.chat_service import ChatService, InvalidChatProfileError
 from app.ai.openrouter import (
     ModelNotAllowedError,
     OpenRouterError,
+    OpenRouterTimeoutError,
     PrivacyConsentRequiredError,
     SpendCapExceededError,
 )
@@ -28,6 +29,7 @@ _ERROR_STATUS_MAP: tuple[tuple[type[BaseException], int], ...] = (
     (ModelNotAllowedError, 403),
     (PermissionError, 403),
     (SpendCapExceededError, 429),
+    (OpenRouterTimeoutError, 504),
     (OpenRouterError, 502),
 )
 
@@ -174,7 +176,9 @@ class ChatRunManager:
             if state.status == "running":
                 self._finalize_stopped(state)
 
-    async def subscribe(self, run_id: str) -> AsyncIterator[dict[str, Any]]:
+    async def subscribe(
+        self, run_id: str, *, heartbeat_seconds: float | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         """Replay recorded events for run_id, then stream live events until completion."""
         state = self._runs.get(run_id)
         if state is None:
@@ -191,7 +195,14 @@ class ChatRunManager:
             if is_terminal:
                 return
             while True:
-                item = await queue.get()
+                if heartbeat_seconds is not None and heartbeat_seconds > 0:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=heartbeat_seconds)
+                    except asyncio.TimeoutError:
+                        yield {"type": "keepalive"}
+                        continue
+                else:
+                    item = await queue.get()
                 if item is None:
                     break
                 yield item

@@ -31,6 +31,7 @@ from app.config import AppSettings
 from app.ai.openrouter import (
     ModelNotAllowedError,
     OpenRouterError,
+    OpenRouterTimeoutError,
     PrivacyConsentRequiredError,
     SpendCapExceededError,
 )
@@ -410,6 +411,8 @@ async def send_chat_message(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except SpendCapExceededError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except OpenRouterTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except OpenRouterError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -511,6 +514,9 @@ async def get_active_chat_run(
     }
 
 
+SSE_HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+
 @ai_router.get("/api/ai/runs/{run_id}/events")
 async def stream_chat_run_events(
     run_id: str,
@@ -522,13 +528,21 @@ async def stream_chat_run_events(
         raise HTTPException(status_code=404, detail=f"Unknown run {run_id!r}")
 
     async def event_stream():
-        async for evt in chat_run_manager.subscribe(run_id):
+        async for evt in chat_run_manager.subscribe(
+            run_id, heartbeat_seconds=SSE_HEARTBEAT_INTERVAL_SECONDS
+        ):
+            if evt.get("type") == "keepalive":
+                yield ": keepalive\n\n"
+                continue
             yield f"event: {evt['type']}\ndata: {json.dumps(evt)}\n\n"
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
@@ -580,6 +594,8 @@ async def propose_compile_autofix(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except SpendCapExceededError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except OpenRouterTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except OpenRouterError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

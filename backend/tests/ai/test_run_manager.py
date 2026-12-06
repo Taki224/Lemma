@@ -338,3 +338,93 @@ async def test_prune_completed_runs_keeps_at_most_20_runs() -> None:
         assert manager.get_run(evicted_id) is None
     for kept_id in run_ids[5:]:
         assert manager.get_run(kept_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_subscribe_emits_keepalive_heartbeats_while_waiting() -> None:
+    allow_finish = asyncio.Event()
+
+    async def slow_run(*args: Any, on_event: Any = None, **kwargs: Any) -> ChatTurnResponse:
+        await on_event({"type": "started", "chat_id": "chat-1"})
+        await allow_finish.wait()
+        return ChatTurnResponse(
+            chat_id="chat-1",
+            user_message_id="u1",
+            assistant_message_id="a1",
+            reply="Finished after wait",
+            model="openai/gpt-4o",
+            profile_id="writing",
+            hunks=[],
+            context=[],
+        )
+
+    chat_service = MagicMock()
+    chat_service.run_agent_turn = slow_run
+
+    manager = ChatRunManager()
+    state = manager.start_run(chat_service, **_start_kwargs())
+
+    received: list[dict[str, Any]] = []
+    async for evt in manager.subscribe(state.run_id, heartbeat_seconds=0.02):
+        received.append(evt)
+        if evt["type"] == "keepalive":
+            allow_finish.set()
+
+    types = [e["type"] for e in received]
+    assert "started" in types
+    assert "keepalive" in types
+    assert types[-1] == "done"
+    assert received[-1]["reply"] == "Finished after wait"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_run_events_emits_sse_keepalive_comment_and_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.ai.router as ai_router_mod
+
+    monkeypatch.setattr(ai_router_mod, "SSE_HEARTBEAT_INTERVAL_SECONDS", 0.02)
+
+    allow_finish = asyncio.Event()
+
+    async def slow_run(*args: Any, on_event: Any = None, **kwargs: Any) -> ChatTurnResponse:
+        await on_event({"type": "started", "chat_id": "chat-1"})
+        await allow_finish.wait()
+        return ChatTurnResponse(
+            chat_id="chat-1",
+            user_message_id="u1",
+            assistant_message_id="a1",
+            reply="Stream ok",
+            model="openai/gpt-4o",
+            profile_id="writing",
+            hunks=[],
+            context=[],
+        )
+
+    chat_service = MagicMock()
+    chat_service.run_agent_turn = slow_run
+
+    manager = ChatRunManager()
+    state = manager.start_run(chat_service, **_start_kwargs())
+
+    fake_request = MagicMock()
+    fake_request.app.state.chat_run_manager = manager
+    response = await ai_router_mod.stream_chat_run_events(
+        run_id=state.run_id,
+        request=fake_request,
+        _session=MagicMock(),
+    )
+
+    assert response.headers.get("cache-control") == "no-cache"
+    assert response.headers.get("x-accel-buffering") == "no"
+
+    chunks: list[str] = []
+    async for raw in response.body_iterator:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        chunks.append(text)
+        if text == ": keepalive\n\n":
+            allow_finish.set()
+
+    assert ": keepalive\n\n" in chunks
+    assert any(c.startswith("event: done\n") for c in chunks)
+
