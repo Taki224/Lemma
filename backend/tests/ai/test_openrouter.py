@@ -14,9 +14,11 @@ from app.ai.openrouter import (
     ModelNotAllowedError,
     OpenRouterClient,
     OpenRouterError,
+    OpenRouterTimeoutError,
     PrivacyConsentRequiredError,
     SpendCapExceededError,
 )
+from app.ai.run_manager import _map_exception_to_http
 from app.config import bootstrap_data_dir
 from app.config_secrets import SecretsStore
 from app.db import DatabaseManager
@@ -1070,6 +1072,108 @@ async def test_actual_cost_null_or_invalid_tool_calls_retry_local_retry_and_visi
         [{"role": "user", "content": [{"type": "input_text", "text": "a" * 400}]}]
     )
     assert tokens >= 100
+
+
+@pytest.mark.asyncio
+async def test_httpx_empty_timeout_and_transport_errors_have_clear_messages_and_release_spend(
+    tmp_path: Path,
+) -> None:
+    settings, db, secrets = _make_environment(tmp_path)
+    settings.privacy_consent_accepted = True
+    settings.openrouter_timeout_seconds = 180
+    registry = _make_registry(db, ["openai/gpt-4o"])
+
+    def raise_read_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(raise_read_timeout),
+        base_url="https://openrouter.ai/api/v1",
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        with pytest.raises(OpenRouterTimeoutError) as exc_info:
+            await client.complete(
+                model="openai/gpt-4o",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+    msg = str(exc_info.value)
+    assert "ReadTimeout" in msg
+    assert "180s" in msg
+    assert _map_exception_to_http(exc_info.value) == (504, msg)
+    assert client.get_daily_spend_usd() == 0.0
+
+    def raise_protocol_error(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError("")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(raise_protocol_error),
+        base_url="https://openrouter.ai/api/v1",
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        with pytest.raises(OpenRouterError) as proto_exc:
+            await client.complete(
+                model="openai/gpt-4o",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+    assert not isinstance(proto_exc.value, OpenRouterTimeoutError)
+    assert "RemoteProtocolError" in str(proto_exc.value)
+    assert not str(proto_exc.value).rstrip().endswith(":")
+
+
+@pytest.mark.asyncio
+async def test_local_model_timeout_and_configurable_timeout_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_TIMEOUT_SECONDS", "420")
+    settings, db, secrets = _make_environment(tmp_path)
+    assert settings.openrouter_timeout_seconds == 420
+
+    registry = ModelRegistry(db)
+    registry.enable(
+        EnabledModel(
+            id="local-llama",
+            name="Local Llama",
+            context_length=32768,
+            prompt_price_per_token=0.0,
+            completion_price_per_token=0.0,
+            supports_vision=False,
+            verified=False,
+            provider="local",
+            base_url="http://localhost:11434/v1",
+        )
+    )
+
+    def raise_local_timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(raise_local_timeout),
+    ) as http_client:
+        client = OpenRouterClient(
+            db=db, secrets=secrets, settings=settings, registry=registry, http_client=http_client
+        )
+        timeout = client._request_timeout()
+        assert timeout.read == 420.0
+        assert timeout.connect == 30.0
+        assert timeout.write == 60.0
+        assert timeout.pool == 30.0
+
+        with pytest.raises(OpenRouterTimeoutError) as exc_info:
+            await client.complete(
+                model="local-llama",
+                messages=[{"role": "user", "content": "hi"}],
+            )
+
+    assert "Local model" in str(exc_info.value)
+    assert "ReadTimeout" in str(exc_info.value)
+    assert "420s" in str(exc_info.value)
+
 
 
 

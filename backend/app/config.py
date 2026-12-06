@@ -45,6 +45,7 @@ class AppSettings(BaseModel):
     session_idle_timeout_seconds: int = Field(default=43200, ge=60)
     compile_timeout_seconds: int = Field(default=60, ge=1)
     compile_memory_limit_mb: int = Field(default=1024, ge=64)
+    openrouter_timeout_seconds: int = Field(default=300, ge=5, le=3600)
     overlap_ngram_words: int = Field(default=8, ge=3)
     candidate_ttl_days: int = Field(default=14, ge=1)
     snapshot_compact_threshold: int = Field(default=100, ge=5)
@@ -111,6 +112,7 @@ class AppSettings(BaseModel):
             "session_idle_timeout_seconds": self.session_idle_timeout_seconds,
             "compile_timeout_seconds": self.compile_timeout_seconds,
             "compile_memory_limit_mb": self.compile_memory_limit_mb,
+            "openrouter_timeout_seconds": self.openrouter_timeout_seconds,
             "overlap_ngram_words": self.overlap_ngram_words,
             "candidate_ttl_days": self.candidate_ttl_days,
             "snapshot_compact_threshold": self.snapshot_compact_threshold,
@@ -137,6 +139,7 @@ def _apply_env_overrides(merged: dict[str, Any]) -> None:
         "SESSION_IDLE_TIMEOUT_SECONDS": "session_idle_timeout_seconds",
         "COMPILE_TIMEOUT_SECONDS": "compile_timeout_seconds",
         "COMPILE_MEMORY_LIMIT_MB": "compile_memory_limit_mb",
+        "OPENROUTER_TIMEOUT_SECONDS": "openrouter_timeout_seconds",
         "OVERLAP_NGRAM_WORDS": "overlap_ngram_words",
         "CANDIDATE_TTL_DAYS": "candidate_ttl_days",
         "SNAPSHOT_COMPACT_THRESHOLD": "snapshot_compact_threshold",

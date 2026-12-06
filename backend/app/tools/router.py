@@ -19,6 +19,7 @@ from app.ai.apply_patch import _normalize_rel_path
 from app.ai.openrouter import (
     ModelNotAllowedError,
     OpenRouterError,
+    OpenRouterTimeoutError,
     PrivacyConsentRequiredError,
     SpendCapExceededError,
 )
@@ -76,6 +77,8 @@ def _raise_http_for_ai_error(exc: Exception) -> Never:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     if isinstance(exc, SpendCapExceededError):
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if isinstance(exc, OpenRouterTimeoutError):
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     if isinstance(exc, OpenRouterError):
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     raise exc

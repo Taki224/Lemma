@@ -41,6 +41,33 @@ class OpenRouterError(RuntimeError):
     """Raised when OpenRouter API fails or API key is missing."""
 
 
+class OpenRouterTimeoutError(OpenRouterError):
+    """Raised when an OpenRouter or local model HTTP request times out."""
+
+
+def _format_httpx_error(
+    exc: httpx.HTTPError,
+    *,
+    provider: str,
+    timeout_seconds: float | None = None,
+) -> str:
+    """Format an httpx transport error so exceptions with empty str(exc) still explain the failure."""
+    exc_type = type(exc).__name__
+    detail = str(exc).strip()
+    if isinstance(exc, httpx.TimeoutException):
+        if isinstance(exc, httpx.ReadTimeout) and timeout_seconds is not None:
+            base = (
+                f"{provider} request timed out waiting for a response after "
+                f"{int(round(timeout_seconds))}s ({exc_type})"
+            )
+        else:
+            base = f"{provider} request timed out ({exc_type})"
+        return f"{base}: {detail}" if detail else f"{base}."
+    if detail:
+        return f"{provider} request failed ({exc_type}): {detail}"
+    return f"{provider} request failed ({exc_type})."
+
+
 class OpenRouterFinishError(OpenRouterError):
     """Raised when OpenRouter terminates a completion with finish_reason='error'."""
 
@@ -460,17 +487,56 @@ class OpenRouterClient:
             )
         return headers
 
+    def _request_timeout(self) -> httpx.Timeout:
+        raw = getattr(self.settings, "openrouter_timeout_seconds", 300)
+        try:
+            read_timeout = max(5.0, float(raw))
+        except (TypeError, ValueError):
+            read_timeout = 300.0
+        connect_timeout = min(30.0, read_timeout)
+        return httpx.Timeout(
+            connect=connect_timeout,
+            read=read_timeout,
+            write=min(60.0, read_timeout),
+            pool=connect_timeout,
+        )
+
     async def _post_openrouter_json(
         self, endpoint: str, payload: dict[str, Any], headers: dict[str, str], label: str
     ) -> Any:
+        timeout = self._request_timeout()
         try:
             if self._http_client is not None:
                 resp = await self._http_client.post(endpoint, json=payload, headers=headers)
             else:
-                async with httpx.AsyncClient(base_url=OPENROUTER_BASE_URL, timeout=120.0) as client:
+                async with httpx.AsyncClient(
+                    base_url=OPENROUTER_BASE_URL, timeout=timeout
+                ) as client:
                     resp = await client.post(endpoint, json=payload, headers=headers)
+        except httpx.TimeoutException as exc:
+            message = _format_httpx_error(
+                exc, provider="OpenRouter", timeout_seconds=timeout.read
+            )
+            logger.warning(
+                "OpenRouter %s request timed out on %s (%s): %s",
+                label,
+                endpoint,
+                type(exc).__name__,
+                str(exc).strip() or repr(exc),
+            )
+            raise OpenRouterTimeoutError(message) from exc
         except httpx.HTTPError as exc:
-            raise OpenRouterError(f"OpenRouter request failed: {exc}") from exc
+            message = _format_httpx_error(
+                exc, provider="OpenRouter", timeout_seconds=timeout.read
+            )
+            logger.warning(
+                "OpenRouter %s request failed on %s (%s): %s",
+                label,
+                endpoint,
+                type(exc).__name__,
+                str(exc).strip() or repr(exc),
+            )
+            raise OpenRouterError(message) from exc
 
         if resp.status_code >= 400:
             raise OpenRouterError(
@@ -758,6 +824,7 @@ class OpenRouterClient:
             headers["Authorization"] = f"Bearer {local_api_key}"
 
         async def post_local(req_payload: dict[str, Any]) -> Any:
+            timeout = self._request_timeout()
             try:
                 if self._http_client is not None:
                     resp = await self._http_client.post(
@@ -767,16 +834,33 @@ class OpenRouterClient:
                     )
                 else:
                     async with httpx.AsyncClient(
-                        base_url=target_base_url, timeout=120.0
+                        base_url=target_base_url, timeout=timeout
                     ) as client:
                         resp = await client.post(
                             "/chat/completions",
                             json=req_payload,
                             headers=headers,
                         )
+            except httpx.TimeoutException as exc:
+                message = _format_httpx_error(
+                    exc, provider="Local model", timeout_seconds=timeout.read
+                )
+                logger.warning(
+                    "Local model server request timed out (%s): %s",
+                    type(exc).__name__,
+                    str(exc).strip() or repr(exc),
+                )
+                raise OpenRouterTimeoutError(message) from exc
             except httpx.HTTPError as exc:
-                logger.warning("Local model server request failed: %s", exc)
-                raise OpenRouterError("Local model request failed.") from exc
+                message = _format_httpx_error(
+                    exc, provider="Local model", timeout_seconds=timeout.read
+                )
+                logger.warning(
+                    "Local model server request failed (%s): %s",
+                    type(exc).__name__,
+                    str(exc).strip() or repr(exc),
+                )
+                raise OpenRouterError(message) from exc
 
             if resp.status_code >= 400:
                 raise OpenRouterError(
