@@ -1789,6 +1789,7 @@ test("test_zotero_connected_references_bib_locks_editing_syncs_and_disconnects_w
             collection_key: "COLL_AI",
             added_bib_count: 1,
             updated_bib_count: 0,
+            removed_bib_count: 1,
             synced_bib_count: 2,
             synced_pdf_count: 0,
           }),
@@ -1828,7 +1829,7 @@ test("test_zotero_connected_references_bib_locks_editing_syncs_and_disconnects_w
     fireEvent.click(screen.getByRole("button", { name: "Sync" }));
     await waitFor(() => {
       expect(view().state.doc.toString()).toContain("leviathan_fast_2023");
-      expect(screen.getByTestId("zotero-sync-banner").textContent).toContain("Zotero: 1 added, 0 updated");
+      expect(screen.getByTestId("zotero-sync-banner").textContent).toContain("Zotero: 1 added, 0 updated, 1 removed");
     });
 
     // Clicking Disconnect Zotero removes the banner, preserves references.bib and its content, and unlocks editing

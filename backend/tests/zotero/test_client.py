@@ -252,7 +252,7 @@ async def test_create_accepted_item_defaults_push_disabled_and_deduplicates_by_d
 
 
 @pytest.mark.asyncio
-async def test_sync_merges_verified_bib_with_etag_check_without_removing_local_entries(
+async def test_sync_prunes_removed_entries_disambiguates_keys_and_checks_etag(
     tmp_path: Path,
 ) -> None:
     settings = bootstrap_data_dir(tmp_path / "data")
@@ -261,7 +261,7 @@ async def test_sync_merges_verified_bib_with_etag_check_without_removing_local_e
     project_service = ProjectService(data_dir=settings.data_dir, db=db)
     meta = project_service.create_project("Zotero Sync Study")
 
-    # Seed local custom .bib entry and a colliding key "smith2024"
+    # Seed stale entries that are no longer in Zotero
     local_bib = """@book{localcustom1999,
   author = {Local, Author},
   title = {My Custom Local Monograph},
@@ -293,10 +293,22 @@ async def test_sync_merges_verified_bib_with_etag_check_without_removing_local_e
                             "key": "ZITEM1",
                             "itemType": "journalArticle",
                             "citationKey": "smith2024",
-                            "title": "Zotero Smith Paper with Different DOI",
+                            "title": "Zotero Smith Paper One",
                             "creators": [{"firstName": "Bob", "lastName": "Smith", "creatorType": "author"}],
                             "date": "2024",
-                            "DOI": "10.2000/zotero.smith.2024",
+                            "DOI": "10.2000/zotero.smith.2024a",
+                        },
+                    },
+                    {
+                        "key": "ZITEM1B",
+                        "data": {
+                            "key": "ZITEM1B",
+                            "itemType": "journalArticle",
+                            "citationKey": "smith2024",
+                            "title": "Zotero Smith Paper Two",
+                            "creators": [{"firstName": "Bob", "lastName": "Smith", "creatorType": "author"}],
+                            "date": "2024",
+                            "DOI": "10.2000/zotero.smith.2024b",
                         },
                     },
                     {
@@ -341,19 +353,18 @@ async def test_sync_merges_verified_bib_with_etag_check_without_removing_local_e
         cache_dir=settings.zotero_cache_dir,
     )
 
-    assert sync_res.synced_bib_count == 2
+    assert sync_res.synced_bib_count == 3
+    assert sync_res.added_bib_count == 3
+    assert sync_res.removed_bib_count == 2
     assert sync_res.synced_pdf_count == 1
     assert sync_res.key_remapping == {"smith2024": "smith2024a"}
 
-    # Verify local custom entries survived and colliding Zotero key was disambiguated to smith2024a
+    # Verify stale entries were removed and colliding Zotero keys were disambiguated
     updated_bib = project_service.read_file(meta.project_id, "references.bib")
     entries = parse_bib_file(updated_bib.text)
-    assert "localcustom1999" in entries
-    assert entries["localcustom1999"].title == "My Custom Local Monograph"
-    assert "smith2024" in entries
-    assert entries["smith2024"].title == "Local Smith Paper"
-    assert "smith2024a" in entries
-    assert entries["smith2024a"].title == "Zotero Smith Paper with Different DOI"
+    assert set(entries) == {"smith2024", "smith2024a", "lewis2020rag"}
+    assert entries["smith2024"].title == "Zotero Smith Paper One"
+    assert entries["smith2024a"].title == "Zotero Smith Paper Two"
     assert "lewis2020rag" in entries
 
     # Verify ETag check is enforced via ProjectService.write_file when concurrent edit occurs
@@ -487,22 +498,92 @@ async def test_sync_refreshes_existing_entries_from_zotero_under_their_local_key
         collection_key="COLL01", project_id=meta.project_id,
         project_service=project_service, cache_dir=settings.zotero_cache_dir,
     )
-    assert (first.added_bib_count, first.updated_bib_count) == (1, 2)
+    assert (first.added_bib_count, first.updated_bib_count, first.removed_bib_count) == (1, 2, 1)
 
     entries = parse_bib_file(project_service.read_file(meta.project_id, "references.bib").text)
-    assert set(entries) == {"myleviathan", "yao_react_2023", "untouched1999", "zhang_brand_2026"}
+    assert set(entries) == {"myleviathan", "yao_react_2023", "zhang_brand_2026"}
     assert entries["myleviathan"].entry_type == "inproceedings"
     assert entries["myleviathan"].title == "Fast Inference from Transformers via Speculative Decoding"
     assert "booktitle = {Proceedings of ICML}" in entries["myleviathan"].raw_bibtex
     assert "booktitle = {ICLR}" in entries["yao_react_2023"].raw_bibtex
-    assert entries["untouched1999"].title == "Not In Zotero"
+    assert "untouched1999" not in entries
     assert "publisher = {arXiv}" in entries["zhang_brand_2026"].raw_bibtex
 
     second = await client.sync_collection_to_project(
         collection_key="COLL01", project_id=meta.project_id,
         project_service=project_service, cache_dir=settings.zotero_cache_dir,
     )
-    assert (second.added_bib_count, second.updated_bib_count) == (0, 0)
+    assert (second.added_bib_count, second.updated_bib_count, second.removed_bib_count) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_sync_paginates_zotero_items_before_pruning(tmp_path: Path) -> None:
+    settings = bootstrap_data_dir(tmp_path / "data")
+    db = DatabaseManager(db_path=settings.db_path, backup_dir=settings.backups_dir)
+    db.initialize()
+    project_service = ProjectService(data_dir=settings.data_dir, db=db)
+    meta = project_service.create_project("Zotero Pagination Study")
+
+    local_bib = """@misc{noauthor_google_nodate,
+  title = {Google Maps}
+}
+
+@article{smith_second_2025,
+  title = {Second Page Paper},
+  author = {Smith, Jane},
+  year = {2025}
+}
+"""
+    project_service.write_file(
+        project_id=meta.project_id, rel_path="references.bib", content=local_bib, expected_etag=None
+    )
+
+    page1 = [
+        {
+            "key": "P1",
+            "data": {
+                "itemType": "journalArticle",
+                "title": "First Page Paper",
+                "creators": [{"creatorType": "author", "lastName": "Doe", "firstName": "John"}],
+                "date": "2024",
+            },
+        }
+    ]
+    page2 = [
+        {
+            "key": "P2",
+            "data": {
+                "itemType": "journalArticle",
+                "title": "Second Page Paper",
+                "creators": [{"creatorType": "author", "lastName": "Smith", "firstName": "Jane"}],
+                "date": "2025",
+            },
+        }
+    ]
+    seen_starts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/collections/COLL01/items"):
+            start = request.url.params.get("start", "0")
+            seen_starts.append(start)
+            body = page1 if start == "0" else page2
+            return httpx.Response(200, json=body, headers={"Total-Results": "2"})
+        return httpx.Response(200, json=[])
+
+    client = ZoteroClient(
+        api_key="sync-key", library_id="12345", library_type="user",
+        transport=httpx.MockTransport(handler),
+    )
+
+    res = await client.sync_collection_to_project(
+        collection_key="COLL01", project_id=meta.project_id,
+        project_service=project_service, cache_dir=settings.zotero_cache_dir,
+    )
+    assert seen_starts == ["0", "1"]
+    assert (res.added_bib_count, res.removed_bib_count) == (1, 1)
+    entries = parse_bib_file(project_service.read_file(meta.project_id, "references.bib").text)
+    assert set(entries) == {"doe_first_2024", "smith_second_2025"}
+    assert "noauthor_google_nodate" not in entries
 
 
 @pytest.mark.asyncio
