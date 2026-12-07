@@ -2581,9 +2581,7 @@ class ChatService:
                         for hit in hits
                     )
                     working_notes.append(
-                        f"Search project index for {decision.query!r}:\n{formatted_hits}\n"
-                        "(Search hits show previews only; call action 'read' on the relevant "
-                        "file and line range to load verbatim lines before answering or editing.)"
+                        f"Search project index for {decision.query!r}:\n{formatted_hits}"
                     )
                 else:
                     working_notes.append(
