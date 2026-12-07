@@ -44,6 +44,48 @@ export interface ReviewStudioViewProps {
   onClose?: () => void;
 }
 
+function formatReportLabel(report: ReviewReportSummary): string {
+  const rawTs = (report.timestamp || "").trim();
+  if (rawTs) {
+    const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(rawTs) ? rawTs : `${rawTs}Z`;
+    const parsed = new Date(normalized);
+    if (!Number.isNaN(parsed.getTime())) {
+      const localStr = parsed.toLocaleString(undefined, {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      return `${localStr} (${report.issue_count} issues, ${report.snapshot_sha.slice(0, 7)})`;
+    }
+  }
+  return `${report.report_id} (${report.issue_count} issues, ${report.snapshot_sha.slice(0, 7)})`;
+}
+
+function formatIssuesAsText(items: ReviewIssueItem[]): string {
+  return items
+    .map((iss, idx) => {
+      const loc: string[] = [];
+      if (iss.file_path) {
+        loc.push(iss.resolved_line ? `${iss.file_path}:${iss.resolved_line}` : iss.file_path);
+      }
+      if (iss.page_number) {
+        loc.push(`Page ${iss.page_number}`);
+      }
+      const header = `${idx + 1}. [${iss.severity.toUpperCase()}] ${iss.title}${
+        loc.length ? ` (${loc.join(", ")})` : ""
+      }`;
+      const lines = [header, `Reviewer: ${iss.reviewer_persona} (${iss.model})`];
+      if (iss.quoted_anchor) lines.push(`Anchor: "${iss.quoted_anchor}"`);
+      if (iss.critique) lines.push(`Critique: ${iss.critique}`);
+      if (iss.suggested_fix) lines.push(`Suggested fix: ${iss.suggested_fix}`);
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
 export function ReviewStudioView({
   projectId,
   csrfToken,
@@ -74,6 +116,7 @@ export function ReviewStudioView({
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [issues, setIssues] = useState<ReviewIssueItem[]>([]);
   const [severityFilter, setSeverityFilter] = useState<"all" | "major" | "minor" | "nit">("all");
+  const [copiedAll, setCopiedAll] = useState<boolean>(false);
   const isMounted = useRef(true);
 
   useEffect(() => {
@@ -225,6 +268,31 @@ export function ReviewStudioView({
     if (severityFilter === "all") return true;
     return iss.severity === severityFilter;
   });
+
+  const handleCopyAll = async () => {
+    if (filteredIssues.length === 0) return;
+    const text = formatIssuesAsText(filteredIssues);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setCopiedAll(true);
+      setTimeout(() => {
+        if (isMounted.current) setCopiedAll(false);
+      }, 2000);
+    } catch {
+      setErrorMessage("Could not copy review findings to clipboard.");
+    }
+  };
 
   return (
     <div className="lemma-review-studio" data-testid="review-studio-view">
@@ -395,7 +463,7 @@ export function ReviewStudioView({
               >
                 {reports.map((r) => (
                   <option key={r.report_id} value={r.report_id}>
-                    {r.report_id} ({r.issue_count} issues, {r.snapshot_sha.slice(0, 7)})
+                    {formatReportLabel(r)}
                   </option>
                 ))}
               </select>
@@ -430,6 +498,15 @@ export function ReviewStudioView({
               onClick={() => setSeverityFilter("nit")}
             >
               Nit ({issues.filter((i) => i.severity === "nit").length})
+            </button>
+            <button
+              type="button"
+              className="lemma-btn lemma-btn-small lemma-btn-secondary"
+              data-testid="copy-all-issues-btn"
+              disabled={filteredIssues.length === 0}
+              onClick={handleCopyAll}
+            >
+              {copiedAll ? "Copied!" : `Copy all (${filteredIssues.length})`}
             </button>
           </div>
         </div>
@@ -481,6 +558,16 @@ export function ReviewStudioView({
                         onClick={() => onJumpToPage?.(iss.page_number!)}
                       >
                         Jump to Page {iss.page_number}
+                      </button>
+                    )}
+                    {onProposeFix && (
+                      <button
+                        type="button"
+                        className="lemma-btn lemma-btn-small lemma-btn-primary"
+                        data-testid={`fix-with-ai-btn-${iss.issue_id}`}
+                        onClick={() => onProposeFix(iss)}
+                      >
+                        Fix with AI
                       </button>
                     )}
                   </div>
