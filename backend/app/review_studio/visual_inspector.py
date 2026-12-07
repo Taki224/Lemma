@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from app.ai.openrouter import OpenRouterClient
-from app.review_studio.text_review import ReviewIssue, Severity
+from app.review_studio.text_review import ReviewIssue, Severity, extract_json_issue_list
 
 
 def _open_pdf_doc(pdf_path: Path) -> Any:
@@ -27,7 +27,7 @@ class VisualPageInspector:
         self,
         pdf_path: Path,
         dpi: int = 150,
-        max_pages: int = 20,
+        max_pages: int = 40,
     ) -> list[tuple[int, bytes]]:
         """Rasterize compiled PDF pages in CPU memory to PNG bytes."""
         if not pdf_path.is_file():
@@ -63,102 +63,104 @@ class VisualPageInspector:
         vision_model: str,
         openrouter: OpenRouterClient,
         session_id: str | None = None,
+        pages_per_batch: int = 4,
     ) -> list[ReviewIssue]:
-        """Send rasterized PDF page PNGs to vision model to detect typesetting and layout defects."""
+        """Send rasterized PDF page PNGs in batches to vision model to detect layout defects."""
         rendered_pages = self.render_pdf_pages_to_png(pdf_path)
         if not rendered_pages:
             return []
 
         total_pages = len(rendered_pages)
-        png_images = [img for _, img in rendered_pages]
-
-        prompt_messages = [
-            {
-                "role": "user",
-                "content": (
-                    f"You are inspecting a {total_pages}-page compiled academic LaTeX paper.\n"
-                    "Inspect the attached rendered page images for any visual, typesetting, and layout defects:\n"
-                    "1. Overflowing equations (Overfull \\hbox protruding into margins or two-column gutters)\n"
-                    "2. Clipped figures or charts extending beyond margins\n"
-                    "3. Cramped or misaligned tables with overlapping column text\n"
-                    "4. Tiny or unreadable axis labels and chart legends\n"
-                    "5. Widows or orphans (isolated single lines at the top or bottom of a page/column)\n\n"
-                    "Output ONLY a valid JSON array of issue objects with this schema:\n"
-                    "[\n"
-                    "  {\n"
-                    '    "severity": "major" | "minor" | "nit",\n'
-                    '    "page_number": 1,\n'
-                    '    "title": "Short title",\n'
-                    '    "critique": "Detailed description of the layout defect",\n'
-                    '    "suggested_fix": "Targeted LaTeX fix (e.g. multline, resizebox, adjust columnwidth)"\n'
-                    "  }\n"
-                    "]\n"
-                    "No markdown backticks or surrounding text outside the JSON array."
-                ),
-            }
-        ]
-
-        completion = await openrouter.complete(
-            model=vision_model,
-            messages=prompt_messages,
-            vision_images=png_images,
-            max_tokens=4096,
-            session_id=session_id,
-        )
-
-        content = completion.content.strip()
-        if content.startswith("```"):
-            content = re.sub(r"^```(?:json)?\s*", "", content)
-            content = re.sub(r"\s*```$", "", content)
-
-        try:
-            parsed = json.loads(content)
-        except Exception:
-            return []
-
-        if not isinstance(parsed, list):
-            return []
-
+        batch_size = max(1, pages_per_batch)
         issues: list[ReviewIssue] = []
-        for item in parsed:
-            if not isinstance(item, dict):
+
+        for start_idx in range(0, total_pages, batch_size):
+            batch = rendered_pages[start_idx : start_idx + batch_size]
+            batch_first_page = batch[0][0]
+            batch_last_page = batch[-1][0]
+            png_images = [img for _, img in batch]
+            page_scope = (
+                f"page {batch_first_page} of {total_pages}"
+                if batch_first_page == batch_last_page
+                else f"pages {batch_first_page}-{batch_last_page} of {total_pages}"
+            )
+
+            prompt_messages = [
+                {
+                    "role": "user",
+                    "content": (
+                        f"You are inspecting {page_scope} of a compiled academic LaTeX paper.\n"
+                        "Inspect the attached rendered page images (in page order) for any visual, typesetting, and layout defects:\n"
+                        "1. Overflowing equations (Overfull \\hbox protruding into margins or two-column gutters)\n"
+                        "2. Clipped figures or charts extending beyond margins\n"
+                        "3. Misplaced floats (figures or tables that floated past a section heading into a later unrelated section, or far from where they are referenced; suggest \\FloatBarrier from placeins or [H] from float)\n"
+                        "4. Cramped or misaligned tables with overlapping column text\n"
+                        "5. Tiny or unreadable axis labels, diagram text, and chart legends\n"
+                        "6. Widows, orphans, or awkward large whitespace gaps caused by floats\n\n"
+                        "Output ONLY a valid JSON array of issue objects with this schema:\n"
+                        "[\n"
+                        "  {\n"
+                        '    "severity": "major" | "minor" | "nit",\n'
+                        f'    "page_number": {batch_first_page},\n'
+                        '    "title": "Short title",\n'
+                        '    "critique": "Detailed description of the layout defect",\n'
+                        '    "suggested_fix": "Targeted LaTeX fix (e.g. \\FloatBarrier, [H], multline, resizebox)"\n'
+                        "  }\n"
+                        "]\n"
+                        "No markdown backticks or surrounding text outside the JSON array."
+                    ),
+                }
+            ]
+
+            completion = await openrouter.complete(
+                model=vision_model,
+                messages=prompt_messages,
+                vision_images=png_images,
+                max_tokens=4096,
+                session_id=session_id,
+            )
+
+            try:
+                parsed = extract_json_issue_list(completion.content)
+            except ValueError:
                 continue
 
-            raw_severity = str(item.get("severity") or "minor").lower()
-            sev: Severity = (
-                "major"
-                if raw_severity == "major"
-                else ("nit" if raw_severity == "nit" else "minor")
-            )
+            for item in parsed:
+                raw_severity = str(item.get("severity") or "minor").lower()
+                sev: Severity = (
+                    "major"
+                    if raw_severity == "major"
+                    else ("nit" if raw_severity == "nit" else "minor")
+                )
 
-            raw_page = item.get("page_number")
-            page_num = 1
-            if isinstance(raw_page, (int, float)):
-                page_num = int(raw_page)
+                raw_page = item.get("page_number")
+                page_num = batch_first_page
+                if isinstance(raw_page, (int, float)):
+                    page_num = int(raw_page)
 
-            # Validate and clamp page_number between 1 and total_pages
-            if page_num < 1:
-                page_num = 1
-            elif page_num > total_pages:
-                page_num = total_pages
+                # Validate and clamp page_number between 1 and total_pages
+                if page_num < 1:
+                    page_num = 1
+                elif page_num > total_pages:
+                    page_num = total_pages
 
-            iss = ReviewIssue(
-                issue_id=f"iss_{pysecrets.token_hex(6)}",
-                reviewer_persona="visual_layout_inspector",
-                model=vision_model,
-                severity=sev,
-                file_path="",
-                line_number=None,
-                page_number=page_num,
-                quoted_anchor="",
-                title=str(item.get("title") or "Visual Layout Defect").strip(),
-                critique=str(item.get("critique") or "").strip(),
-                suggested_fix=(
-                    str(item.get("suggested_fix")).strip()
-                    if item.get("suggested_fix")
-                    else None
-                ),
-            )
-            issues.append(iss)
+                iss = ReviewIssue(
+                    issue_id=f"iss_{pysecrets.token_hex(6)}",
+                    reviewer_persona="visual_layout_inspector",
+                    model=vision_model,
+                    severity=sev,
+                    file_path="",
+                    line_number=None,
+                    page_number=page_num,
+                    quoted_anchor="",
+                    title=str(item.get("title") or "Visual Layout Defect").strip(),
+                    critique=str(item.get("critique") or "").strip(),
+                    suggested_fix=(
+                        str(item.get("suggested_fix")).strip()
+                        if item.get("suggested_fix")
+                        else None
+                    ),
+                )
+                issues.append(iss)
 
         return issues

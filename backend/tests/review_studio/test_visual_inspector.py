@@ -111,3 +111,61 @@ async def test_inspect_pages_returns_page_linked_layout_issues(
 
     # Out of range page 999 should be clamped to valid total pages (2)
     assert issues[1].page_number == 2
+
+
+@pytest.mark.asyncio
+async def test_inspect_pages_batches_pages_and_parses_wrapped_json(
+    tmp_path: Path,
+    mock_openrouter: OpenRouterClient,
+) -> None:
+    from app.review_studio.text_review import extract_json_issue_list
+
+    assert extract_json_issue_list('Here are the findings:\n{"issues": [{"title": "A"}]}') == [
+        {"title": "A"}
+    ]
+    assert extract_json_issue_list('Summary:\n```json\n[{"title": "B"}]\n```\nDone.') == [
+        {"title": "B"}
+    ]
+
+    inspector = VisualPageInspector()
+    pdf_path = tmp_path / "thesis.pdf"
+    pdf_path.write_bytes(b"%PDF-1.5 dummy")
+    valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 20
+    rendered = [(i, valid_png) for i in range(1, 7)]  # 6 pages -> 2 batches of 4 and 2
+
+    responses = [
+        CompletionResult(
+            content='Findings: {"issues": [{"severity": "minor", "page_number": 3, "title": "Misplaced float", "critique": "Figure 4.1 floated into Section 4.5"}]}',
+            model="deepseek/deepseek-v4.1",
+            prompt_tokens=100,
+            completion_tokens=50,
+            cost_usd=0.0,
+            reservation_id="b1",
+        ),
+        CompletionResult(
+            content="[]",
+            model="deepseek/deepseek-v4.1",
+            prompt_tokens=100,
+            completion_tokens=5,
+            cost_usd=0.0,
+            reservation_id="b2",
+        ),
+    ]
+    mock_complete = AsyncMock(side_effect=responses)
+    mock_openrouter.complete = mock_complete  # type: ignore[method-assign]
+
+    with patch.object(inspector, "render_pdf_pages_to_png", return_value=rendered):
+        issues = await inspector.inspect_pages(
+            pdf_path=pdf_path,
+            vision_model="deepseek/deepseek-v4.1",
+            openrouter=mock_openrouter,
+            pages_per_batch=4,
+        )
+
+    assert mock_complete.call_count == 2
+    assert len(mock_complete.call_args_list[0].kwargs["vision_images"]) == 4
+    assert len(mock_complete.call_args_list[1].kwargs["vision_images"]) == 2
+    assert "Misplaced floats" in mock_complete.call_args_list[0].kwargs["messages"][0]["content"]
+    assert len(issues) == 1
+    assert issues[0].page_number == 3
+    assert issues[0].title == "Misplaced float"
