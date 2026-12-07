@@ -464,10 +464,15 @@ class OpenRouterClient:
                     (reservation_id,),
                 )
 
+    _APPLY_PATCH_UNSUPPORTED_PREFIXES: tuple[str, ...] = ("deepseek/",)
+
     def supports_apply_patch(self, model: str) -> bool:
         """Return True when `model` is an enabled OpenRouter model eligible for apply_patch."""
         enabled_model = self.registry.get_model(model)
-        return enabled_model is not None and enabled_model.provider != "local"
+        if enabled_model is None or enabled_model.provider == "local":
+            return False
+        model_id = (enabled_model.id or model or "").strip().lower()
+        return not model_id.startswith(self._APPLY_PATCH_UNSUPPORTED_PREFIXES)
 
     def supports_vision(self, model: str) -> bool:
         """Return True when `model` supports vision inputs (or is unknown in registry)."""

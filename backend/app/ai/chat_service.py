@@ -69,6 +69,7 @@ from app.ai.openrouter import (
     OpenRouterError,
     OpenRouterFinishError,
 )
+from app.ai.profile_router import has_explicit_edit_request
 from app.ai.project_index import (
     ProjectIndex,
     ProjectIndexStore,
@@ -331,6 +332,13 @@ def _apply_integrity_classification(
         selection_text=str(sel_text) if sel_text else None,
     )
     return turn_assessment.to_dict()
+
+
+_CLAIMED_PATCH_RE = re.compile(
+    r"\b(?:after\s+the\s+patch|in\s+the\s+patch|the\s+patch\s+(?:above|below)"
+    r"|i(?:'ve|\s+have)?\s+(?:resolved|updated|replaced|applied|inserted|added\s+the\s+citations?))\b",
+    re.IGNORECASE,
+)
 
 
 class ChatService:
@@ -1894,6 +1902,11 @@ class ChatService:
                 return _ApplyPatchOutcome(fallback=False, reply=final_reply, hunks=final_hunks)
             return _ApplyPatchOutcome(fallback=True)
         if not result.content.strip() or result.finish_reason == "incomplete":
+            return _ApplyPatchOutcome(fallback=True)
+        if not result.operations and (
+            has_explicit_edit_request(user_prompt)
+            or bool(_CLAIMED_PATCH_RE.search(result.content))
+        ):
             return _ApplyPatchOutcome(fallback=True)
         return _ApplyPatchOutcome(fallback=False, reply=reply_text, hunks=hunks)
 

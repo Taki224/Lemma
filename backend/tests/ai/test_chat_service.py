@@ -4911,3 +4911,72 @@ async def test_extract_hunks_anchors_unique_single_line_substring_preserving_pre
         )
     finally:
         await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_skips_deepseek_and_falls_back_when_no_operations_on_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.ai.model_registry import EnabledModel
+    from app.ai.openrouter import ApplyPatchResult, CompletionResult
+
+    _, _, project_service, chat_service, http_client = _setup_services(tmp_path, "unused")
+    try:
+        chat_service.openrouter.registry.enable(
+            EnabledModel(
+                id="deepseek/deepseek-v4.1",
+                name="DeepSeek V4.1",
+                context_length=65536,
+                prompt_price_per_token=0.0,
+                completion_price_per_token=0.0,
+                supports_vision=False,
+                verified=True,
+                provider="openrouter",
+            )
+        )
+        assert chat_service.openrouter.supports_apply_patch("deepseek/deepseek-v4.1") is False
+        assert chat_service.openrouter.supports_apply_patch("anthropic/claude-3.7-sonnet") is True
+
+        meta = project_service.create_project("ApplyPatchFallback")
+        project_service.write_file(meta.project_id, "main.tex", "alpha % TODO\n")
+        chat = chat_service.create_chat(meta.project_id, "C")
+        chat_service.settings.apply_patch_enabled = True
+
+        async def empty_ops_apply_patch(**_kwargs):
+            return ApplyPatchResult(
+                content="I resolved the TODO — see the note after the patch.",
+                operations=[],
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=15,
+                cost_usd=0.0,
+                finish_reason="stop",
+            )
+
+        async def sr_fallback_complete(**_kwargs):
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nalpha % TODO\n=======\nalpha~\\cite{doe2024}\n>>>>>>> REPLACE",
+                model="anthropic/claude-3.7-sonnet",
+                prompt_tokens=10,
+                completion_tokens=15,
+                cost_usd=0.0,
+                reservation_id="sr-fb",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "apply_patch", empty_ops_apply_patch)
+        monkeypatch.setattr(chat_service.openrouter, "complete", sr_fallback_complete)
+
+        turn = await chat_service.send_message(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Can you replace the TODO?",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(turn.hunks) == 1
+        assert turn.hunks[0].replacement_text == "alpha~\\cite{doe2024}"
+    finally:
+        await http_client.aclose()
