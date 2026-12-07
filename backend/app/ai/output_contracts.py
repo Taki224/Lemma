@@ -19,7 +19,7 @@ _SEARCH_REPLACE_FORMAT = (
 
 CHAT_EDIT_CONTRACT = (
     _SEARCH_REPLACE_FORMAT
-    + "- Copy SEARCH text character-for-character from the editable region or active-file "
+    + "- Copy full SEARCH lines character-for-character from the editable region or active-file "
     "excerpt shown in context, including whitespace and % comments. Include only the lines "
     "you change plus enough neighbouring lines to make the match unique. Leave read-only "
     "reference files unchanged.\n"

@@ -601,6 +601,7 @@ def test_global_intent_catches_multi_todo_and_missing_citation_edits() -> None:
     from app.ai.manuscript_context import is_global_intent
 
     assert is_global_intent("Can you look at the bib file and change these TODOs?", "writing", "writing")
+    assert is_global_intent("Currently te citeations are only added as TODOs in the text.", "synthesis", "synthesis")
     assert is_global_intent("Replace the missing citations in thesis.tex", "writing", "writing")
     assert is_global_intent("Fix all TODOs", "writing", "writing")
     assert not is_global_intent("Explain this theorem", "explain", "explain")

@@ -823,6 +823,67 @@ def _locate_search_span(
     return None
 
 
+_MIN_SUBLINE_ANCHOR_CHARS = 16
+
+
+def _locate_single_line_substring(
+    file_text: str,
+    snippet: str,
+    repl: str,
+    *,
+    window: tuple[int, int] | None = None,
+    search_windows: list[tuple[int, int]] | None = None,
+    exclude_spans: list[tuple[int, int]] | None = None,
+) -> tuple[int, int, str, str] | None:
+    """Anchor a unique single-line substring SEARCH block onto its enclosing line.
+
+    Returns (line_no, line_no, full_original_line, full_replacement_line) only when
+    the single-line snippet appears verbatim exactly once across all allowed lines,
+    preserving the untouched prefix and suffix of long unwrapped LaTeX paragraphs.
+    """
+    norm_snippet = _normalize_newlines(snippet)
+    if "\n" in norm_snippet:
+        return None
+    stripped_snippet = norm_snippet.strip()
+    if len(stripped_snippet) < _MIN_SUBLINE_ANCHOR_CHARS:
+        return None
+
+    norm_file_text = _normalize_newlines(file_text)
+    file_lines = norm_file_text.splitlines()
+    windows = _resolve_search_windows(
+        len(file_lines), window=window, search_windows=search_windows
+    )
+    if not windows:
+        return None
+
+    norm_repl = _normalize_newlines(repl)
+    stripped_repl = norm_repl.strip() if norm_snippet != stripped_snippet else norm_repl
+    seen_lines: set[int] = set()
+    matches: list[tuple[int, str, str]] = []
+    for first, last in windows:
+        for line_no in range(first, last + 1):
+            if line_no in seen_lines or _overlaps_any(line_no, line_no, exclude_spans):
+                continue
+            seen_lines.add(line_no)
+            line = file_lines[line_no - 1]
+            needle = norm_snippet if norm_snippet in line else (
+                stripped_snippet if stripped_snippet in line else ""
+            )
+            if not needle:
+                continue
+            if line.count(needle) != 1:
+                return None
+            repl_sub = norm_repl if needle == norm_snippet else stripped_repl
+            matches.append((line_no, line, line.replace(needle, repl_sub, 1)))
+            if len(matches) > 1:
+                return None
+
+    if len(matches) != 1:
+        return None
+    line_no, orig_line, repl_line = matches[0]
+    return line_no, line_no, orig_line, repl_line
+
+
 def _find_env_candidates(
     file_lines: list[str],
     windows: list[tuple[int, int]],
