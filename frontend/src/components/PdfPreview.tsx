@@ -250,12 +250,13 @@ export function PdfPreview({
   useEffect(() => {
     if (highlightNonce === null || highlightPage === null) return;
     const pageEl = pageRefs.current.get(highlightPage);
-    if (pageEl && typeof pageEl.scrollIntoView === "function") {
+    if (!pageEl) return;
+    if (typeof pageEl.scrollIntoView === "function") {
       pageEl.scrollIntoView({ block: "center", behavior: "smooth" });
     }
     const timer = setTimeout(() => setDismissedNonce(highlightNonce), HIGHLIGHT_DISMISS_MS);
     return () => clearTimeout(timer);
-  }, [highlightNonce, highlightPage]);
+  }, [highlightNonce, highlightPage, pageCount]);
 
   useEffect(() => {
     if (!pdfUrl) {
@@ -846,6 +847,7 @@ export function PdfPreview({
               ))}
               {forwardHighlight &&
                 forwardHighlight.page === pageNum &&
+                (forwardHighlight.width > 0 || forwardHighlight.height > 0) &&
                 forwardHighlight.nonce !== dismissedNonce &&
                 rotation === 0 && (
                 <div

@@ -1522,8 +1522,77 @@ export function App(): React.ReactElement {
           setWorkspaceMode("editor");
           requestJump(filePath, line);
         }}
-        onJumpToPage={(_page) => {
+        onJumpToPage={(page) => {
           setWorkspaceMode("editor");
+          if (!effectivePanes.visible.right) {
+            togglePane("right");
+          }
+          forwardNonceRef.current += 1;
+          setForwardHighlight({
+            page,
+            x: 0,
+            y: 0,
+            h: 0,
+            v: 0,
+            width: 0,
+            height: 0,
+            exact: false,
+            hint: null,
+            nonce: forwardNonceRef.current,
+          });
+        }}
+        onProposeFix={(issue) => {
+          const locParts: string[] = [];
+          if (issue.file_path) {
+            locParts.push(
+              issue.resolved_line ? `${issue.file_path}:${issue.resolved_line}` : issue.file_path
+            );
+          }
+          if (issue.page_number) {
+            locParts.push(`Page ${issue.page_number}`);
+          }
+          const lines = [
+            `Please fix this peer review issue in the manuscript:`,
+            "",
+            `[${issue.severity.toUpperCase()}] ${issue.title}${locParts.length ? ` (${locParts.join(", ")})` : ""}`,
+          ];
+          if (issue.quoted_anchor) {
+            lines.push(`Quoted passage: "${issue.quoted_anchor}"`);
+          }
+          if (issue.critique) {
+            lines.push(`Details: ${issue.critique}`);
+          }
+          if (issue.suggested_fix) {
+            lines.push(`Suggested fix: ${issue.suggested_fix}`);
+          }
+          setWorkspaceMode("editor");
+          if (issue.file_path && issue.resolved_line) {
+            flashOnMountRef.current = true;
+            requestJump(issue.file_path, issue.resolved_line);
+          } else if (issue.page_number) {
+            if (!effectivePanes.visible.right) {
+              togglePane("right");
+            }
+            forwardNonceRef.current += 1;
+            setForwardHighlight({
+              page: issue.page_number,
+              x: 0,
+              y: 0,
+              h: 0,
+              v: 0,
+              width: 0,
+              height: 0,
+              exact: false,
+              hint: null,
+              nonce: forwardNonceRef.current,
+            });
+          }
+          chatDraftPromptNonceRef.current += 1;
+          setChatDraftPrompt({
+            text: lines.join("\n"),
+            nonce: chatDraftPromptNonceRef.current,
+            referenceFile: issue.file_path || undefined,
+          });
         }}
         onClose={() => setWorkspaceMode("editor")}
       />
