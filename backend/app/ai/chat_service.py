@@ -2268,8 +2268,7 @@ class ChatService:
             step_content = ""
 
         if (
-            working_notes is None
-            and prepared.context.mode == "index"
+            prepared.context.mode == "index"
             and (malformed_fc or not (step_content or "").strip())
         ):
             retry_msgs = [
