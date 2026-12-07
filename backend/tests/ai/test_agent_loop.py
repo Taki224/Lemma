@@ -238,6 +238,7 @@ def test_build_step_messages_index_mode_and_search_working_notes() -> None:
     assert content.index("Project index") < content.index("Read-only root preamble") < content.index("Reference block")
     assert "Search for 'ablation':" in content
     assert "sections/methods.tex:42: \\subsection{Ablation}" in content
+    assert "Index search budget (separate from reads):" in content
 
 
 def test_parse_agent_step_decision_find_papers_and_web_search_use_fixed_status() -> None:

@@ -22,6 +22,7 @@ from app.ai.run_manager import ChatRunManager, RunConflictError
 from app.projects.router import MAX_UPLOAD_BYTES
 from app.ai.profile_router import (
     ROUTER_MAX_TOKENS,
+    ensure_edit_capable_profile,
     is_auto_profile,
     parse_routed_profile,
     route_chat_profile,
@@ -343,7 +344,7 @@ async def _profile_for_prompt(
             return route_chat_profile(prompt, has_selection=has_selection)
         chosen = parse_routed_profile(completion.content)
         if chosen is not None:
-            return chosen
+            return ensure_edit_capable_profile(chosen, prompt, has_selection=has_selection)
     return route_chat_profile(prompt, has_selection=has_selection)
 
 

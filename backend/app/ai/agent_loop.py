@@ -16,6 +16,7 @@ from app.ai.prompts import PromptProfile
 from app.ai.reference_context import ReferenceContext
 
 MAX_AGENT_READS = 4
+MAX_INDEX_SEARCHES = 4
 MAX_EXTERNAL_SEARCHES = 3
 STEP_MAX_TOKENS = 1024
 STEP_EXTRA_BODY: dict[str, Any] = {"reasoning": {"effort": "minimal"}}
@@ -194,6 +195,8 @@ def build_step_messages(
     working_notes: list[str] | None = None,
     reads_used: int = 0,
     max_reads: int = MAX_AGENT_READS,
+    index_searches_used: int = 0,
+    max_index_searches: int = MAX_INDEX_SEARCHES,
     user_prompt: str,
     literature_search_enabled: bool = False,
     web_search_enabled: bool = False,
@@ -238,6 +241,12 @@ def build_step_messages(
     parts.append(
         f"Read budget: {reads_used} of {max_reads} reads used ({remaining} remaining)."
     )
+    if context.mode == "index" or index_searches_used > 0:
+        idx_remaining = max(0, max_index_searches - index_searches_used)
+        parts.append(
+            f"Index search budget (separate from reads): "
+            f"{index_searches_used} of {max_index_searches} used ({idx_remaining} remaining)."
+        )
     if literature_search_enabled or web_search_enabled:
         searches_remaining = max(0, max_searches - searches_used)
         parts.append(

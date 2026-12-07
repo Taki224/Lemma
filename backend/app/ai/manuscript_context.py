@@ -86,12 +86,13 @@ _GLOBAL_INTENT_RE = re.compile(
     r"|whole\s+(?:file|document|manuscript|paper|thesis|chapter)"
     r"|review\s+the\s+whole"
     r"|for\s+every\b"
-    r"|every\s+(?:referenced|linked|included|cited|file|path|link|image|figure|occurrence|instance)\b"
+    r"|every\s+(?:referenced|linked|included|cited|file|path|link|image|figure|occurrence|instance|todo)\b"
     r"|everywhere"
     r"|throughout\s+the\s+(?:file|document|manuscript|paper|thesis|chapter)"
     r"|across\s+the\s+(?:file|document|manuscript|paper|thesis|chapter)"
+    r"|(?:update|replace|change|fix|check|find|rename|move)\s+(?:all|these|the)\s+(?:todos?|placeholders?|missing\s+citations?|citations?|references?|occurrences|instances)\b"
     r"|(?:update|replace|change|fix|check|find|rename|move)\s+all\b"
-    r"|all\s+(?:occurrences|instances|paths|links|references|files|images|figures|citations)\b"
+    r"|all\s+(?:occurrences|instances|paths|links|references|files|images|figures|citations|todos?|placeholders?)\b"
     r")\b",
     re.IGNORECASE,
 )

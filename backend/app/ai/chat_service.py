@@ -22,6 +22,7 @@ import httpx
 from app.ai.agent_loop import (
     MAX_AGENT_READS,
     MAX_EXTERNAL_SEARCHES,
+    MAX_INDEX_SEARCHES,
     STEP_EXTRA_BODY,
     STEP_MAX_TOKENS,
     AgentStepDecision,
@@ -2196,6 +2197,7 @@ class ChatService:
         working_notes: list[str] | None,
         reads_used: int,
         searches_used: int,
+        index_searches_used: int = 0,
         on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
     ) -> AgentStepDecision:
         """Execute one agent planning/read step, persist its status row, and emit an event."""
@@ -2209,6 +2211,8 @@ class ChatService:
             working_notes=working_notes,
             reads_used=reads_used,
             max_reads=MAX_AGENT_READS,
+            index_searches_used=index_searches_used,
+            max_index_searches=MAX_INDEX_SEARCHES,
             user_prompt=user_prompt,
             literature_search_enabled=self._literature_search_available(),
             web_search_enabled=self.settings.web_search_enabled,
@@ -2240,14 +2244,20 @@ class ChatService:
             active_file=prepared.resolved_path,
         )
         is_external = decision.action in {"find_papers", "web_search"}
-        if (
-            decision.action != "answer"
-            and (searches_used >= MAX_EXTERNAL_SEARCHES if is_external else reads_used >= MAX_AGENT_READS)
+        is_index_search = decision.action == "search"
+        if decision.action != "answer" and (
+            (is_external and searches_used >= MAX_EXTERNAL_SEARCHES)
+            or (is_index_search and index_searches_used >= MAX_INDEX_SEARCHES)
+            or (not is_external and not is_index_search and reads_used >= MAX_AGENT_READS)
         ):
             decision = AgentStepDecision(
                 status="Reached search limit; preparing answer."
                 if is_external
-                else "Reached read limit; preparing answer.",
+                else (
+                    "Reached index search limit; preparing answer."
+                    if is_index_search
+                    else "Reached read limit; preparing answer."
+                ),
                 action="answer",
             )
         elif (decision.action == "find_papers" and not self._literature_search_available()) or (
@@ -2497,12 +2507,14 @@ class ChatService:
             working_notes=None,
             reads_used=0,
             searches_used=0,
+            index_searches_used=0,
             on_event=on_event,
         )
 
         working_notes: list[str] = []
         reads_used = 0
         searches_used = 0
+        index_searches_used = 0
         norm_active = _normalize_rel_path(prepared.resolved_path) or prepared.resolved_path
         read_windows_by_file: dict[str, list[tuple[int, int]]] = {}
         full_read_files: set[str] = set()
@@ -2551,7 +2563,9 @@ class ChatService:
                         for hit in hits
                     )
                     working_notes.append(
-                        f"Search project index for {decision.query!r}:\n{formatted_hits}"
+                        f"Search project index for {decision.query!r}:\n{formatted_hits}\n"
+                        "(Search hits show previews only; call action 'read' on the relevant "
+                        "file and line range to load verbatim lines before answering or editing.)"
                     )
                 else:
                     working_notes.append(
@@ -2595,6 +2609,8 @@ class ChatService:
                     )
             if decision.action in {"find_papers", "web_search"}:
                 searches_used += 1
+            elif decision.action == "search":
+                index_searches_used += 1
             else:
                 reads_used += 1
             decision = await self._run_agent_step(
@@ -2607,6 +2623,7 @@ class ChatService:
                 working_notes=working_notes,
                 reads_used=reads_used,
                 searches_used=searches_used,
+                index_searches_used=index_searches_used,
                 on_event=on_event,
             )
 

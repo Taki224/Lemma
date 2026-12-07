@@ -1404,7 +1404,8 @@ def test_router_dunder_auto_local_bypass_slot_conflict_autofix_model_and_selecti
             ).json()["chat_id"]
 
             # Local reply model bypasses remote smart routing (no PrivacyConsentRequiredError)
-            # and __auto__ + blank selection (even with positive start_line) resolves to explain.
+            # and __auto__ + blank selection (even with positive start_line) resolves to writing
+            # (not tighten, which requires a non-blank selection, and not explain).
             msg_res = client.post(
                 f"/api/projects/{proj_id}/chats/{chat_id}/messages",
                 json={
@@ -1416,7 +1417,7 @@ def test_router_dunder_auto_local_bypass_slot_conflict_autofix_model_and_selecti
                 headers=headers,
             )
             assert msg_res.status_code == 200
-            assert msg_res.json()["profile_id"] == "explain"
+            assert msg_res.json()["profile_id"] == "writing"
             assert len(remote_calls) == 0
             assert len(local_calls) == 1
 

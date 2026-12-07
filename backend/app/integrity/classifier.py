@@ -31,6 +31,12 @@ _DRAFT_OR_TRANSLATE_RE = re.compile(
     re.IGNORECASE,
 )
 _SUMMARIZE_RE = re.compile(r"\b(summariz\w*|summaris\w*)\b", re.IGNORECASE)
+_CANNOT_EDIT_OR_PASTE_RE = re.compile(
+    r"\b(?:cannot|can't|unable\s+to)\s+(?:produce|generate|provide|make|apply|modify|edit)\b"
+    r"|\bdo\s+not\s+have\s+(?:direct\s+)?file[- ]?(?:read|write)\s+access\b"
+    r"|\bplease\s+paste\b",
+    re.IGNORECASE,
+)
 _ADVISORY_ONLY_PROFILES = frozenset({"explain", "explain_math", "verify_claim", "fix_latex", "compile_autofix"})
 
 # Thresholds for distinguishing minor proofreading vs. substantive prose edits
@@ -303,16 +309,14 @@ def classify_turn(
     asks_summarize = bool(_SUMMARIZE_RE.search(user_prompt or ""))
     summarizing_external_source = has_attachments_or_refs and asks_summarize
 
-    # Advisory/explain replies that don't propose edits to the thesis stay Tier 1 unless
-    # the user explicitly asked to draft/translate prose or summarize an attached/referenced source.
+    # Chat-only replies that don't propose edits to the thesis stay Tier 1 unless
+    # the user explicitly asked to draft/translate prose or summarize an attached/referenced source
+    # (and the model actually fulfilled that request rather than refusing or asking to paste files).
+    is_refusal_or_blocked = bool(_CANNOT_EDIT_OR_PASTE_RE.search(reply or ""))
     is_substantive_chat = (
-        len(reply_words) >= _CHAT_SUBSTANTIVE_REPLY_WORDS
-        and (
-            pid in {"writing", "synthesis", "formal_tone"}
-            or asks_draft_or_translate
-            or summarizing_external_source
-            or (has_attachments_or_refs and pid not in _ADVISORY_ONLY_PROFILES)
-        )
+        not is_refusal_or_blocked
+        and len(reply_words) >= _CHAT_SUBSTANTIVE_REPLY_WORDS
+        and (asks_draft_or_translate or summarizing_external_source)
     )
     if is_substantive_chat:
         tier = 2

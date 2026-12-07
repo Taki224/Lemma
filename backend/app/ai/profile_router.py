@@ -115,28 +115,114 @@ _EXPLAIN: tuple[re.Pattern[str], ...] = tuple(
     )
 )
 
+_NO_EDIT_PROFILES: frozenset[ChatProfileId] = frozenset(
+    {"explain", "explain_math", "verify_claim"}
+)
+
+_EDIT_ACTION_BASE_VERB = (
+    r"(?:fix|rewrite|edit(?!\s+(?:of|on|is|are|was|were)\b)|revise|"
+    r"update(?!\s+(?:of|on|is|are|was|were)\b)|modify|"
+    r"change(?!\s+(?:of|on|is|are|was|were)\b)|add|insert|append|prepend|"
+    r"remove|delete|drop|replace|tighten|"
+    r"shorten|condense|trim|polish|improve|"
+    r"draft(?!\s+(?:of|on|is|are|was|were)\b)|"
+    r"write(?!\s+(?:(?:an?|the|me\s+an?)\s+)?(?:explanation|summary|overview)\b)|"
+    r"rephrase|paraphrase|reword|restructure|"
+    r"expand|merge(?!\s+(?:of|on|is|are|was|were)\b)|combine|"
+    r"split(?!\s+(?:of|on|is|are|was|were)\b)|"
+    r"correct(?!\s*[?!.]*$|\s+(?:of|on|is|are|was|were)\b)|"
+    r"clean\s+up|format(?!\s+(?:of|on|is|are|was|were)\b)|reformat|convert|"
+    r"apply|cite|"
+    r"make\s+(?:it|this|that|these|those|the|my|our|paragraph|section|"
+    r"abstract|intro(?:duction)?|proof|equation|table|sentence|text|prose|tone|"
+    r"a\s+(?:table|figure|list|section|paragraph))\b)"
+)
+
+_EDIT_ACTION_VERB = (
+    r"(?:fix(?:ing)?|rewrit(?:e|ing)|edit(?:ing)?|revis(?:e|ing)|updat(?:e|ing)|modif(?:y|ying)|"
+    r"chang(?:e|ing)|add(?:ing)?|insert(?:ing)?|append(?:ing)?|prepend(?:ing)?|"
+    r"remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|replac(?:e|ing)|tighten(?:ing)?|"
+    r"shorten(?:ing)?|condens(?:e|ing)|trim(?:ming)?|polish(?:ing)?|improv(?:e|ing)|"
+    r"draft(?:ing)?|writ(?:e|ing)(?!\s+(?:(?:an?|the|me\s+an?)\s+)?(?:explanation|summary|overview)\b)|"
+    r"rephras(?:e|ing)|paraphras(?:e|ing)|reword(?:ing)?|restructur(?:e|ing)|"
+    r"expand(?:ing)?|merg(?:e|ing)|combin(?:e|ing)|split(?:ting)?|correct(?:ing)?|"
+    r"clean(?:ing)?\s+up|format(?:ting)?|reformat(?:ting)?|convert(?:ing)?|"
+    r"apply(?:ing)?|cit(?:e|ing)|"
+    r"mak(?:e|ing)\s+(?:it|this|that|these|those|the|my|our|paragraph|section|"
+    r"abstract|intro(?:duction)?|proof|equation|table|sentence|text|prose|tone|"
+    r"a\s+(?:table|figure|list|section|paragraph))\b)"
+)
+
+_REQUEST_LEAD_IN = (
+    r"(?:(?:please|kindly)[,\s]+(?:(?:can|could|would|will)\s+(?:you|we)\s+)?"
+    r"|(?:can|could|would|will)\s+(?:you|we)\s+"
+    r"|help\s+(?:me|us)\s+(?:to\s+)?)"
+)
+
+_MODAL_REQUEST_LEAD_IN = (
+    r"(?:i\s+(?:want|need|would\s+like|'d\s+like)\s+(?:you\s+)?to\s+"
+    r"|let'?s\s+"
+    r"|(?:we|you)\s+(?:should|need\s+to|must)\s+"
+    r"|how\s+about\s+(?:we|you)\s+)"
+)
+
+_IMPERATIVE_PREP_VERB = (
+    r"(?:look|check|read|inspect|open|find|search|go|review|verify|explain|compare)"
+)
+
 _EXPLICIT_EDIT_REQUEST: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE)
     for pattern in (
-        r"(?:^|[,.?!]\s*)(?:"
-        r"(?:please|kindly)[,\s]+(?:(?:can|could|would|will)\s+(?:you|we)\s+)?"
-        r"|(?:can|could|would|will)\s+(?:you|we)\s+"
-        r"|help\s+(?:me|us)\s+(?:to\s+)?"
-        r")(?:(?:please|kindly|just|also|help(?:\s+(?:me|us))?(?:\s+to)?|mind)\s+)*"
-        r"(?:fix(?:ing)?|rewrit(?:e|ing)|edit(?:ing)?|revis(?:e|ing)|updat(?:e|ing)|modif(?:y|ying)|"
-        r"chang(?:e|ing)|add(?:ing)?|insert(?:ing)?|append(?:ing)?|prepend(?:ing)?|"
-        r"remov(?:e|ing)|delet(?:e|ing)|drop(?:ping)?|replac(?:e|ing)|tighten(?:ing)?|"
-        r"shorten(?:ing)?|condens(?:e|ing)|trim(?:ming)?|polish(?:ing)?|improv(?:e|ing)|"
-        r"draft(?:ing)?|writ(?:e|ing)(?!\s+(?:(?:an?|the|me\s+an?)\s+)?(?:explanation|summary|overview)\b)|"
-        r"rephras(?:e|ing)|paraphras(?:e|ing)|reword(?:ing)?|restructur(?:e|ing)|"
-        r"expand(?:ing)?|merg(?:e|ing)|combin(?:e|ing)|split(?:ting)?|correct(?:ing)?|"
-        r"clean(?:ing)?\s+up|format(?:ting)?|reformat(?:ting)?|convert(?:ing)?|"
-        r"apply(?:ing)?|cit(?:e|ing)|"
-        r"mak(?:e|ing)\s+(?:it|this|that|these|those|the|my|our|paragraph|section|"
-        r"abstract|intro(?:duction)?|proof|equation|table|sentence|text|prose|tone|"
-        r"a\s+(?:table|figure|list|section|paragraph))\b)\b",
+        # Direct polite/question-phrased edit request: "Can you rewrite ...?"
+        rf"(?:^|[,.?!;\n]\s*){_REQUEST_LEAD_IN}"
+        r"(?:(?:please|kindly|just|also|help(?:\s+(?:me|us))?(?:\s+to)?|mind)\s+)*"
+        rf"{_EDIT_ACTION_VERB}\b",
+        # Compound polite/question-phrased edit request:
+        # "Can you look at the bib file and change these TODOs?"
+        rf"(?:^|[,.?!;\n]\s*){_REQUEST_LEAD_IN}"
+        r"[^.?!;\n]{1,140}?(?:,\s*|\s+)(?:and|then)\s+(?:(?:please|just|also)\s+)*"
+        rf"{_EDIT_ACTION_VERB}\b",
+        # Sentence-initial first-person/modal edit request:
+        # "I want you to change these TODOs?" / "Let's replace the TODOs?"
+        rf"(?:^|[.?!;\n]\s*){_MODAL_REQUEST_LEAD_IN}"
+        r"(?:(?:please|kindly|just|also)\s+)*"
+        rf"{_EDIT_ACTION_BASE_VERB}\b",
+        # Imperative edit sentence (including conversational confirmations or paired questions):
+        # "What is the right key? Replace the TODO with it." / "Yes, go ahead and edit it."
+        r"(?:^|[.?!;\n]\s*)(?:(?:yes|yeah|ok|okay|sure|great|please|kindly|just|also|then|now|go\s+ahead(?:\s+and)?)[,\s]+)*"
+        rf"{_EDIT_ACTION_BASE_VERB}\b",
+        # Compound imperative: "Look at the bib file and change these TODOs?"
+        # or "Verify this claim and rewrite the sentence."
+        r"(?:^|[.?!;\n]\s*)(?:(?:please|kindly|just|also|then|now)[,\s]+)*"
+        rf"{_IMPERATIVE_PREP_VERB}\b[^.?!;\n]{{1,140}}?(?:,\s*|\s+)(?:and|then)\s+"
+        rf"(?:(?:please|just|also)\s+)*{_EDIT_ACTION_BASE_VERB}\b",
+        # Short follow-up action confirmations: "do it", "go ahead", "ok, proceed"
+        r"^\s*(?:(?:yes|yeah|yep|ok|okay|sure|great|please|kindly)[,!\s]+)*"
+        r"(?:do\s+(?:it|that|this|them|so)"
+        r"|go\s+ahead(?:\s+and\s+do\s+(?:it|that|this|them))?"
+        r"|proceed(?:\s+with\s+(?:it|that|this|the\s+(?:edits?|changes?)))?)"
+        r"(?:\s+please)?[.!?]*\s*$",
     )
 )
+
+
+def has_explicit_edit_request(prompt: str) -> bool:
+    """Return True when the prompt explicitly asks to edit or modify manuscript content."""
+    text = prompt or ""
+    return any(pattern.search(text) for pattern in _EXPLICIT_EDIT_REQUEST)
+
+
+def ensure_edit_capable_profile(
+    profile_id: ChatProfileId,
+    prompt: str,
+    *,
+    has_selection: bool = False,
+) -> ChatProfileId:
+    """Ensure prompts with explicit edit requests never land on a non-edit profile."""
+    if profile_id in _NO_EDIT_PROFILES and has_explicit_edit_request(prompt):
+        routed = route_chat_profile(prompt, has_selection=has_selection)
+        return routed if routed not in _NO_EDIT_PROFILES else "writing"
+    return profile_id
 
 _FIX_LATEX: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern, re.IGNORECASE | re.MULTILINE)
@@ -151,6 +237,8 @@ _FIX_LATEX: tuple[re.Pattern[str], ...] = tuple(
         r"\b(?:overfull|underfull)\s+\\?[hv]box\b",
         r"\b(?:emergency\s+stop|fatal\s+error\s+occurred|runaway\s+argument)\b",
         r"\b(?:reference|citation)\s+[`'\"]?[^\s`'\"]+[`'\"]?\s+(?:on\s+page\s+\d+\s+)?undefined\b",
+        r"\b(?:references?|bibliography|citations?)\b[^.?!\n]{0,60}\b(?:do(?:es)?n'?t|do\s+not|does\s+not|not|never|fail(?:s|ed|ing)?\s+to)\s+(?:appear|show(?:\s+up)?|render|print|resolve|work)\b",
+        r"\b(?:bib\s+file|\.bib)\b[^.?!\n]{0,60}\b(?:not\s+(?:showing|appearing|rendering|working|loaded)|do(?:es)?n'?t\s+(?:appear|show(?:\s+up)?|render|work))\b",
         r"\benvironment\s+\S+\s+undefined\b",
         r"\bpackage\s+\S+\s+error\b",
         r"^!\s*latex\s+error\b",
@@ -172,13 +260,14 @@ def route_chat_profile(prompt: str, *, has_selection: bool = False) -> ChatProfi
     Everything else stays on drafting.
     """
     text = prompt or ""
+    explicit_edit = has_explicit_edit_request(text)
     if any(pattern.search(text) for pattern in _PROOFREADING):
         return "proofreading"
     if any(pattern.search(text) for pattern in _FIX_LATEX):
         return "fix_latex"
-    if any(pattern.search(text) for pattern in _EXPLAIN_MATH):
+    if not explicit_edit and any(pattern.search(text) for pattern in _EXPLAIN_MATH):
         return "explain_math"
-    if any(pattern.search(text) for pattern in _VERIFY_CLAIM):
+    if not explicit_edit and any(pattern.search(text) for pattern in _VERIFY_CLAIM):
         return "verify_claim"
     if has_selection:
         if any(pattern.search(text) for pattern in _FORMAL_TONE):
@@ -187,7 +276,7 @@ def route_chat_profile(prompt: str, *, has_selection: bool = False) -> ChatProfi
             return "tighten"
     if any(pattern.search(text) for pattern in _SYNTHESIS):
         return "synthesis"
-    if any(pattern.search(text) for pattern in _EXPLICIT_EDIT_REQUEST):
+    if explicit_edit:
         return "writing"
     if any(pattern.search(text) for pattern in _EXPLAIN):
         return "explain"
@@ -206,6 +295,7 @@ ROUTER_INSTRUCTION = (
     "explain_math: explain mathematical notation, equations, or derivations step by step.\n"
     "explain: answer a question, explain a concept, methodology, experimental setup, or continue a discussion without editing manuscript prose.\n"
     "fix_latex: diagnose and fix LaTeX compilation errors, warnings, missing packages, or build issues.\n"
+    "If the request asks to edit, change, fix, replace, add, remove, or update any file, choose an edit-capable profile (writing, synthesis, proofreading, tighten, formal_tone, or fix_latex) — never explain, explain_math, or verify_claim.\n"
     "No other text."
 )
 

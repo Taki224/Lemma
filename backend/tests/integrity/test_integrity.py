@@ -135,6 +135,31 @@ def test_classifier_turn_chat_only() -> None:
     )
     assert t2_short.flags.proportionality_nudge is True
 
+    # Writing-mode turn with no proposed hunks (e.g. refusal / asking to paste files) -> Tier 1
+    no_edit_reply = (
+        "I cannot produce SEARCH/REPLACE edit blocks yet because the editable sections of "
+        "thesis.tex and the contents of references.bib are not visible verbatim in the current "
+        "context. To generate exact edits for every placeholder and verify that the bibliography "
+        "is properly wired up, please paste references.bib and the relevant body sections of "
+        "thesis.tex along with the template file. Once those excerpts are in context I will "
+        "provide exact edit blocks for your manuscript right away."
+    )
+    t1_no_edit = classify_turn(
+        profile_id="writing",
+        user_prompt="edit it",
+        reply=no_edit_reply,
+    )
+    assert t1_no_edit.tier == 1
+
+    # Explicit drafting request in chat with substantive prose and no refusal -> Tier 2
+    draft_reply = " ".join(["sentence"] * 75)
+    t2_draft = classify_turn(
+        profile_id="writing",
+        user_prompt="Draft the introduction paragraph for my thesis.",
+        reply=draft_reply,
+    )
+    assert t2_draft.tier == 2
+
 
 def test_audit_log_store_and_hidden_from_file_tree(tmp_path: Path) -> None:
     settings = bootstrap_data_dir(tmp_path / "data")

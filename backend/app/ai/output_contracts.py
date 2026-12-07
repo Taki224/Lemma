@@ -70,12 +70,17 @@ AGENT_STEP_CONTRACT: str = (
     '- When `"action"` is `"search"`, include `"query"` (required search string) and optional '
     '`"path"` (file path filter to narrow the search). Prefer `"search"` over guessing line '
     "numbers when locating commands, paths, or occurrences; remember line 1 / preamble for "
-    "`\\documentclass` and `\\usepackage`.\n"
+    "`\\documentclass` and `\\usepackage`. Search returns short previews only: once it locates "
+    'relevant line ranges, call `"read"` on those ranges before choosing `"answer"`.\n'
     '- When `"action"` is `"read"`, include `"path"` (exact path from the available project or '
     'attached files), plus optional `"focus"` (keywords), optional `"start_line"` / `"end_line"` '
     '(1-based integers for seeking within text files), and optional `"pages"` (1-based page list '
     "for PDFs).\n"
-    '- Choose `"answer"` only if nothing useful remains to search or read.\n'
+    "- When only the project index is shown, the active file body is not in context yet: use "
+    '`"search"` and `"read"` to inspect the relevant spans and related project files (e.g. `.bib`, '
+    "`.cls`, included `.tex` files) instead of guessing or asking the user to paste files.\n"
+    '- Choose `"answer"` only once you have read the verbatim lines needed to answer or edit. '
+    "Any edits happen in the final answer step using the verbatim excerpts you read here.\n"
     "- Never claim a file was updated, saved, or compiled.\n"
     "- Never propose edits inside a step decision."
 )
