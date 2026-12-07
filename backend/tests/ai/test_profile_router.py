@@ -5,6 +5,7 @@ import pytest
 from app.ai.profile_router import (
     ROUTER_HISTORY_MAX_MESSAGES,
     ROUTER_HISTORY_MESSAGE_CHARS,
+    ensure_edit_capable_profile,
     parse_routed_profile,
     resolve_chat_profile_id,
     route_chat_profile,
@@ -158,12 +159,60 @@ def test_router_messages_includes_recent_history_when_present() -> None:
         ("Can you write a summary of this theorem?", False, "explain"),
         ("Could you write an overview of section 2?", False, "explain"),
         ("Can you make sense of this notation?", False, "explain"),
+        (
+            "I see whats the issue. In the tex file its actually not cited. Its just given as TODO. "
+            "Can you look at the bib file and change these TODOs to the correct citetation?",
+            False,
+            "writing",
+        ),
+        ("Could you check section 2 and update the citations?", False, "writing"),
+        ("Please read the appendix, then fix the table?", False, "writing"),
+        ("Look at the bib file and change these TODOs to the correct citation?", False, "writing"),
+        ("What is the right key? Replace the TODO with it.", False, "writing"),
+        ("Yes, edit it.", False, "writing"),
+        ("Ok, go ahead and replace the TODOs?", False, "writing"),
+        ("I want you to change these TODOs?", False, "writing"),
+        ("Let's replace the TODOs with citations?", False, "writing"),
+        ("How about we rewrite this paragraph?", False, "writing"),
+        ("Verify this claim and rewrite the sentence if unsupported.", False, "writing"),
+        ("Explain this equation and fix the notation in section 2.", False, "writing"),
+        (
+            "i have the references in the bib file but they dont appear in the thesis tex. Why?",
+            False,
+            "fix_latex",
+        ),
+        ("What is the difference between read and write?", False, "explain"),
+        ("Does this algorithm split and merge nodes?", False, "explain"),
+        ("Can you explain the difference between A and B and write a summary?", False, "explain"),
+        ("Can you explain why we should remove this?", False, "explain"),
+        ("The loss is convex. Correct?", False, "explain"),
+        ("Format of the table?", False, "explain"),
+        ("Draft of the abstract?", False, "explain"),
+        ("Update on the experiment?", False, "explain"),
     ],
 )
 def test_question_phrased_edit_requests_route_correctly(
     prompt: str, has_selection: bool, expected: str
 ) -> None:
     assert route_chat_profile(prompt, has_selection=has_selection) == expected
+
+
+def test_ensure_edit_capable_profile_overrides_non_edit_routes_on_edit_requests() -> None:
+    edit_prompt = (
+        "Can you look at the bib file and change these TODOs to the correct citation?"
+    )
+    assert ensure_edit_capable_profile("explain", edit_prompt) == "writing"
+    assert ensure_edit_capable_profile("explain_math", edit_prompt) == "writing"
+    assert ensure_edit_capable_profile("verify_claim", edit_prompt) == "writing"
+    assert ensure_edit_capable_profile("synthesis", edit_prompt) == "synthesis"
+
+    for follow_up in ("do it", "go ahead", "yes, do it", "ok, proceed"):
+        assert ensure_edit_capable_profile("explain", follow_up) == "writing"
+
+    non_edit_prompt = "Can you explain how speculative decoding works?"
+    assert ensure_edit_capable_profile("explain", non_edit_prompt) == "explain"
+    assert ensure_edit_capable_profile("explain_math", "Explain this equation") == "explain_math"
+    assert ensure_edit_capable_profile("verify_claim", "Verify this claim") == "verify_claim"
 
 
 def test_resolve_accepts_dunder_auto_alias() -> None:

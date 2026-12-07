@@ -686,10 +686,20 @@ def _matches_path_filter(rel_path: str, norm_filter: str) -> bool:
 
 
 def _extract_preview(
-    file_index: FileIndex, start_line: int, end_line: int, max_len: int = 200
+    file_index: FileIndex,
+    start_line: int,
+    end_line: int,
+    max_len: int = 260,
+    *,
+    query_cf: str = "",
+    tokens: list[str] | None = None,
 ) -> str:
-    """Build a compact single-line preview from chunks overlapping [start_line, end_line]."""
-    snippets: list[str] = []
+    """Build a compact single-line preview from chunks overlapping [start_line, end_line].
+
+    When query_cf/tokens are supplied, centers the preview on the first matching line
+    so late-chunk matches (e.g. a % TODO comment at the end of a section) are not cut off.
+    """
+    lines: list[str] = []
     for chunk in file_index.chunks:
         if chunk.end_line < start_line or chunk.start_line > end_line:
             continue
@@ -699,12 +709,39 @@ def _extract_preview(
         for raw in chunk_lines[lo : hi + 1]:
             stripped = raw.strip()
             if stripped:
-                snippets.append(stripped)
-            if len(" ".join(snippets)) >= max_len:
-                break
+                lines.append(stripped)
+
+    if not lines:
+        return ""
+
+    start_idx = 0
+    if query_cf or tokens:
+        match_idx: int | None = None
+        if query_cf:
+            for idx, line in enumerate(lines):
+                if query_cf in line.casefold():
+                    match_idx = idx
+                    break
+        if match_idx is None and tokens:
+            for idx, line in enumerate(lines):
+                line_tokens = _tokenize_text(line)
+                if any(tok in line_tokens for tok in tokens):
+                    match_idx = idx
+                    break
+        if match_idx is not None and match_idx > 0:
+            # Keep the whole span if it already fits; otherwise start at the matching line.
+            if len(" ".join(lines[: match_idx + 1])) > max_len:
+                start_idx = match_idx
+
+    snippets: list[str] = []
+    for line in lines[start_idx:]:
+        snippets.append(line)
         if len(" ".join(snippets)) >= max_len:
             break
     joined = " ".join(snippets)
+    prefix = "... " if start_idx > 0 else ""
+    if prefix:
+        joined = prefix + joined
     if len(joined) <= max_len:
         return joined
     return joined[: max_len - 3].rstrip() + "..."
@@ -798,7 +835,13 @@ def search_project_index(
             score, reason = _score_entity(entity, query_cf, tokens)
             if score <= 0.0:
                 continue
-            preview = _extract_preview(file_index, entity.start_line, entity.end_line)
+            preview = _extract_preview(
+                file_index,
+                entity.start_line,
+                entity.end_line,
+                query_cf=query_cf,
+                tokens=tokens,
+            )
             if not preview:
                 preview = f"[{entity.kind}] {entity.name}"
             candidates.append(
@@ -816,7 +859,13 @@ def search_project_index(
             score, reason = _score_chunk(chunk, query_cf, tokens)
             if score <= 0.0:
                 continue
-            preview = _extract_preview(file_index, chunk.start_line, chunk.end_line)
+            preview = _extract_preview(
+                file_index,
+                chunk.start_line,
+                chunk.end_line,
+                query_cf=query_cf,
+                tokens=tokens,
+            )
             candidates.append(
                 IndexSearchHit(
                     file_path=chunk.file_path,

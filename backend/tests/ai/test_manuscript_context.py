@@ -595,3 +595,12 @@ def test_has_valid_selection_rejects_blank_text_with_positive_start_line() -> No
     assert has_valid_selection({"text": "Second line", "start_line": 0}) is True
     assert has_valid_selection({"text": None, "start_line": 0}) is False
     assert has_valid_selection({"text": None, "start_line": True}) is False
+
+
+def test_global_intent_catches_multi_todo_and_missing_citation_edits() -> None:
+    from app.ai.manuscript_context import is_global_intent
+
+    assert is_global_intent("Can you look at the bib file and change these TODOs?", "writing", "writing")
+    assert is_global_intent("Replace the missing citations in thesis.tex", "writing", "writing")
+    assert is_global_intent("Fix all TODOs", "writing", "writing")
+    assert not is_global_intent("Explain this theorem", "explain", "explain")

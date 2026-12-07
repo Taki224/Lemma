@@ -765,3 +765,23 @@ def test_search_project_index_empty_query_and_limit() -> None:
     limited = search_project_index(project_index, "Topic", limit=3)
     assert len(limited) == 3
     assert search_project_index(project_index, "Topic", limit=0) == []
+
+
+def test_search_project_index_centers_preview_on_late_chunk_match() -> None:
+    filler = "This introductory paragraph explains background context in considerable detail. " * 4
+    tex = "\n".join(
+        [
+            "\\section{Motivation and Problem Context}",
+            filler.strip(),
+            filler.strip(),
+            "CodeCarbon tracks GPU energy consumption during inference. % TODO: Verify citation for CodeCarbon",
+        ]
+    )
+    project_index = ProjectIndex(
+        project_id="proj-preview-center",
+        files={"thesis.tex": index_tex_text("thesis.tex", tex)},
+    )
+
+    hits = search_project_index(project_index, "TODO")
+    assert hits
+    assert "TODO: Verify citation for CodeCarbon" in hits[0].preview
