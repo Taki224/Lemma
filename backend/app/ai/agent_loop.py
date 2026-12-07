@@ -25,6 +25,50 @@ LITERATURE_STATUS = "Searching the literature…"
 WEB_STATUS = "Searching the web…"
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_DSML_INVOKE_RE = re.compile(
+    r"<\s*[\|\uff5c]\s*DSML\s*[\|\uff5c]\s*invoke\s+name=[\"'](?P<name>[^\"']+)[\"'][^>]*>"
+    r"(?P<body>.*?)"
+    r"</\s*[\|\uff5c]\s*DSML\s*[\|\uff5c]\s*invoke\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\s*[\|\uff5c]\s*DSML\s*[\|\uff5c]\s*parameter\s+name=[\"'](?P<name>[^\"']+)[\"'][^>]*>"
+    r"(?P<value>.*?)"
+    r"</\s*[\|\uff5c]\s*DSML\s*[\|\uff5c]\s*parameter\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _extract_dsml_object(raw: str) -> dict[str, Any] | None:
+    """Fallback parser when models like DeepSeek emit DSML XML tool calls instead of JSON."""
+    match = _DSML_INVOKE_RE.search(raw or "")
+    if not match:
+        return None
+    action = match.group("name").strip().lower()
+    if action not in {"read", "search", "find_papers", "web_search"}:
+        return None
+    params: dict[str, str] = {}
+    for p_match in _DSML_PARAM_RE.finditer(match.group("body")):
+        params[p_match.group("name").strip().lower()] = p_match.group("value").strip()
+    data: dict[str, Any] = {"action": action}
+    path = params.get("path") or params.get("file") or params.get("file_path")
+    if path:
+        data["path"] = path
+    if "query" in params:
+        data["query"] = params["query"]
+    if "focus" in params:
+        data["focus"] = params["focus"]
+    start_val = params.get("start_line") or params.get("start")
+    if start_val:
+        data["start_line"] = start_val
+    end_val = params.get("end_line") or params.get("end")
+    if end_val:
+        data["end_line"] = end_val
+    if action == "read" and path:
+        data["status"] = f"Reading {path}"
+    elif action == "search" and params.get("query"):
+        data["status"] = f"Searching for {params['query']}"
+    return data
 
 
 @dataclass(frozen=True)
@@ -119,7 +163,7 @@ def parse_agent_step_decision(
     )
     fallback = sanitize_status_line(default_status, "Preparing response")
 
-    data = _extract_json_object(raw)
+    data = _extract_json_object(raw) or _extract_dsml_object(raw)
     if data is None:
         return AgentStepDecision(status=fallback, action="answer")
 
@@ -236,6 +280,13 @@ def build_step_messages(
         notes_body = "\n\n".join(note for note in working_notes if note.strip())
         if notes_body:
             parts.append(f"Working notes from searches and files already read:\n{notes_body}")
+            if any(note.startswith("Search project index") for note in working_notes):
+                parts.append(
+                    'Note: search hits above are previews only. To load verbatim lines before '
+                    'answering or editing, reply with a single JSON object such as '
+                    '{"status": "...", "action": "read", "path": "...", "start_line": 1, "end_line": 100} '
+                    "(never XML or DSML tool-call tags)."
+                )
 
     remaining = max(0, max_reads - reads_used)
     parts.append(

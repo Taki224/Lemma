@@ -329,3 +329,32 @@ def test_parse_agent_step_prefers_action_dict_rejects_unicode_digits_and_accepts
     # Scalar string page is also accepted.
     raw_str_page = '{"status": "Reading", "action": "read", "path": "paper.pdf", "pages": "5"}'
     assert parse_agent_step_decision(raw_str_page, is_initial=False, active_file="main.tex").pages == [5]
+
+
+def test_parse_agent_step_decision_dsml_fallback() -> None:
+    dsml = (
+        "< | DSML | calls>\n"
+        '< | DSML | invoke name="read">\n'
+        '< | DSML | parameter name="file" string="true">thesis.tex</ | DSML | parameter>\n'
+        '< | DSML | parameter name="start" string="false">65</ | DSML | parameter>\n'
+        '< | DSML | parameter name="end" string="false">200</ | DSML | parameter>\n'
+        "</ | DSML | invoke>\n"
+        "</ | DSML | calls>"
+    )
+    decision = parse_agent_step_decision(dsml, is_initial=False, active_file="thesis.tex")
+    assert decision.action == "read"
+    assert decision.path == "thesis.tex"
+    assert decision.start_line == 65
+    assert decision.end_line == 200
+    assert decision.status == "Reading thesis.tex"
+
+    fullwidth = (
+        '<｜DSML｜invoke name="search">'
+        '<｜DSML｜parameter name="query" string="true">TODO</｜DSML｜parameter>'
+        '<｜DSML｜parameter name="path" string="true">thesis.tex</｜DSML｜parameter>'
+        "</｜DSML｜invoke>"
+    )
+    search_decision = parse_agent_step_decision(fullwidth, is_initial=True, active_file="thesis.tex")
+    assert search_decision.action == "search"
+    assert search_decision.query == "TODO"
+    assert search_decision.path == "thesis.tex"
