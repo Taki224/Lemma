@@ -108,6 +108,7 @@ class ZoteroSyncResult:
     etag: str
     added_bib_count: int = 0
     updated_bib_count: int = 0
+    removed_bib_count: int = 0
 
 
 def _normalize_title(title: str | None) -> str:
@@ -241,6 +242,19 @@ def _find_bib_entry_span(bib_text: str, cite_key: str) -> tuple[int, int] | None
             if depth == 0:
                 return match.start(), pos + 1
     return None
+
+
+def _remove_bib_entry(bib_text: str, cite_key: str) -> tuple[str, bool]:
+    span = _find_bib_entry_span(bib_text, cite_key)
+    if span is None:
+        return bib_text, False
+    before = bib_text[: span[0]].rstrip()
+    after = bib_text[span[1] :].lstrip()
+    if before and after:
+        return f"{before}\n\n{after}", True
+    if before:
+        return f"{before}\n", True
+    return after, True
 
 
 def _candidate_to_zotero_payload(
@@ -449,7 +463,9 @@ class ZoteroClient:
         refreshed_keys: set[str] = set()
         synced_bib_count = 0
         updated_bib_count = 0
+        removed_bib_count = 0
         synced_pdf_count = 0
+        bib_items: list[tuple[dict[str, Any], str, str, str]] = []
 
         async with self._create_http_client() as http:
             items_path = (
@@ -457,11 +473,31 @@ class ZoteroClient:
                 if not clean_coll or clean_coll == "root"
                 else f"{self._library_prefix}/collections/{clean_coll}/items"
             )
-            items_resp = await http.get(items_path)
-            items_resp.raise_for_status()
-            raw_items = items_resp.json()
-            if not isinstance(raw_items, list):
-                raw_items = []
+            raw_items: list[Any] = []
+            page_limit = 100
+            start = 0
+            max_pages = 50
+            for _ in range(max_pages):
+                items_resp = await http.get(
+                    items_path,
+                    params={"limit": page_limit, "start": start},
+                )
+                items_resp.raise_for_status()
+                page = items_resp.json()
+                if not isinstance(page, list) or not page:
+                    break
+                raw_items.extend(page)
+                start += len(page)
+                total_header = items_resp.headers.get("Total-Results")
+                if total_header is not None:
+                    try:
+                        if start >= int(total_header):
+                            break
+                    except ValueError:
+                        if len(page) < page_limit:
+                            break
+                elif len(page) < page_limit:
+                    break
 
             for raw in raw_items:
                 if not isinstance(raw, dict):
@@ -510,47 +546,78 @@ class ZoteroClient:
 
                 desired_key = _derive_zotero_cite_key(data)
                 item_doi = normalize_doi(str(data.get("DOI") or ""))
+                bib_items.append((data, title_text, desired_key, item_doi))
 
-                # The same paper already in references.bib (same DOI, or same key and title) is refreshed
-                # from Zotero under its existing key, so \cite commands keep resolving.
-                local_key: str | None = None
-                if item_doi and item_doi in existing_doi_to_key:
-                    local_key = existing_doi_to_key[item_doi]
-                elif desired_key in existing_entries and _normalize_title(
-                    existing_entries[desired_key].title
-                ) == _normalize_title(title_text):
-                    local_key = desired_key
-                if local_key is not None:
-                    if local_key != desired_key:
-                        key_remapping[desired_key] = local_key
-                    synced_bib_count += 1
-                    span = (
-                        _find_bib_entry_span(working_bib_text, local_key)
-                        if local_key in existing_entries and local_key not in refreshed_keys
-                        else None
+        matched_items: list[tuple[str, str, dict[str, Any]]] = []
+        new_items: list[tuple[str, str, dict[str, Any]]] = []
+        matched_existing_keys: set[str] = set()
+
+        for data, title_text, desired_key, item_doi in bib_items:
+            # The same paper already in references.bib (same DOI, or same key and title) is refreshed
+            # from Zotero under its existing key, so \cite commands keep resolving.
+            local_key: str | None = None
+            if item_doi and item_doi in existing_doi_to_key:
+                local_key = existing_doi_to_key[item_doi]
+            elif desired_key in existing_entries and _normalize_title(
+                existing_entries[desired_key].title
+            ) == _normalize_title(title_text):
+                local_key = desired_key
+
+            if local_key is not None:
+                matched_existing_keys.add(local_key)
+                matched_items.append((local_key, desired_key, data))
+            else:
+                new_items.append((desired_key, item_doi, data))
+
+        # Remove entries that are no longer present in the synced Zotero collection.
+        for existing_key in list(existing_entries.keys()):
+            if existing_key not in matched_existing_keys:
+                working_bib_text, removed = _remove_bib_entry(working_bib_text, existing_key)
+                if removed:
+                    removed_bib_count += 1
+                    taken_keys.discard(existing_key)
+                    norm_d = normalize_doi(existing_entries[existing_key].doi)
+                    if norm_d and existing_doi_to_key.get(norm_d) == existing_key:
+                        existing_doi_to_key.pop(norm_d, None)
+
+        for local_key, desired_key, data in matched_items:
+            if local_key != desired_key:
+                key_remapping[desired_key] = local_key
+            synced_bib_count += 1
+            span = (
+                _find_bib_entry_span(working_bib_text, local_key)
+                if local_key in existing_entries and local_key not in refreshed_keys
+                else None
+            )
+            if span is not None:
+                refreshed_keys.add(local_key)
+                new_block = _zotero_item_to_bibtex(local_key, data)
+                old_block = working_bib_text[span[0] : span[1]]
+                if " ".join(old_block.split()) != " ".join(new_block.split()):
+                    working_bib_text = (
+                        working_bib_text[: span[0]] + new_block + working_bib_text[span[1] :]
                     )
-                    if span is not None:
-                        refreshed_keys.add(local_key)
-                        new_block = _zotero_item_to_bibtex(local_key, data)
-                        old_block = working_bib_text[span[0] : span[1]]
-                        if " ".join(old_block.split()) != " ".join(new_block.split()):
-                            working_bib_text = (
-                                working_bib_text[: span[0]] + new_block + working_bib_text[span[1] :]
-                            )
-                            updated_bib_count += 1
-                    continue
+                    updated_bib_count += 1
 
-                resolved_key = disambiguate_cite_key(desired_key, taken_keys)
-                if resolved_key != desired_key:
-                    key_remapping[desired_key] = resolved_key
-
-                taken_keys.add(resolved_key)
-                if item_doi:
-                    existing_doi_to_key[item_doi] = resolved_key
-
-                bib_block = _zotero_item_to_bibtex(resolved_key, data)
-                appended_blocks.append(bib_block)
+        for desired_key, item_doi, data in new_items:
+            if item_doi and item_doi in existing_doi_to_key:
+                local_key = existing_doi_to_key[item_doi]
+                if local_key != desired_key:
+                    key_remapping[desired_key] = local_key
                 synced_bib_count += 1
+                continue
+
+            resolved_key = disambiguate_cite_key(desired_key, taken_keys)
+            if resolved_key != desired_key:
+                key_remapping[desired_key] = resolved_key
+
+            taken_keys.add(resolved_key)
+            if item_doi:
+                existing_doi_to_key[item_doi] = resolved_key
+
+            bib_block = _zotero_item_to_bibtex(resolved_key, data)
+            appended_blocks.append(bib_block)
+            synced_bib_count += 1
 
         if appended_blocks:
             base = working_bib_text.rstrip()
@@ -579,6 +646,7 @@ class ZoteroClient:
             etag=write_res.etag,
             added_bib_count=len(appended_blocks),
             updated_bib_count=updated_bib_count,
+            removed_bib_count=removed_bib_count,
         )
 
     async def create_accepted_item(

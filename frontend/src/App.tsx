@@ -561,7 +561,12 @@ export function App(): React.ReactElement {
         setZoteroPullStatus(typeof data.detail === "string" ? data.detail : "Zotero sync failed.");
         return;
       }
-      setZoteroPullStatus(`Zotero: ${Number(data.added_bib_count || 0)} added, ${Number(data.updated_bib_count || 0)} updated`);
+      const addedCount = Number(data.added_bib_count || 0);
+      const updatedCount = Number(data.updated_bib_count || 0);
+      const removedCount = Number(data.removed_bib_count || 0);
+      setZoteroPullStatus(
+        `Zotero: ${addedCount} added, ${updatedCount} updated, ${removedCount} removed`
+      );
       const fileTimeout = createFetchTimeout(15000);
       try {
         const fileRes = await fetch(
