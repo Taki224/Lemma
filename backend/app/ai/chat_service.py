@@ -36,6 +36,7 @@ from app.ai.edit_anchoring import (
     _locate_code_fence_anchor,
     _locate_line_span,
     _locate_search_span,
+    _locate_single_line_substring,
     _normalize_newlines,
     _overlaps_any,
     _parse_unified_diff_hunks_with_hints,
@@ -1124,9 +1125,20 @@ class ChatService:
                 exclude_spans=used_spans,
             )
             if located is None:
-                unanchored += 1
-                continue
-            s_ln, e_ln, located_text = located
+                subline = _locate_single_line_substring(
+                    target.text,
+                    orig,
+                    repl,
+                    window=target_window,
+                    search_windows=target.search_windows,
+                    exclude_spans=used_spans,
+                )
+                if subline is None:
+                    unanchored += 1
+                    continue
+                s_ln, e_ln, located_text, repl = subline
+            else:
+                s_ln, e_ln, located_text = located
             if _normalize_newlines(located_text) == repl:
                 continue
             used_spans.append((s_ln, e_ln))
@@ -2556,6 +2568,12 @@ class ChatService:
                     else []
                 )
                 if hits:
+                    for hit in hits:
+                        hit_norm = _normalize_rel_path(hit.file_path)
+                        if hit_norm and hit_norm == norm_active and hit.start_line >= 1 and hit.end_line >= hit.start_line:
+                            read_windows_by_file.setdefault(hit_norm, []).append(
+                                (hit.start_line, hit.end_line)
+                            )
                     markers = prepared.ref_context.quote_markers or prepared.context.quote_markers
                     formatted_hits = "\n".join(
                         f"- {hit.file_path}:{hit.start_line}-{hit.end_line} ({hit.reason}): "

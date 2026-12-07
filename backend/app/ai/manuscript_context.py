@@ -91,6 +91,7 @@ _GLOBAL_INTENT_RE = re.compile(
     r"|throughout\s+the\s+(?:file|document|manuscript|paper|thesis|chapter)"
     r"|across\s+the\s+(?:file|document|manuscript|paper|thesis|chapter)"
     r"|(?:update|replace|change|fix|check|find|rename|move)\s+(?:all|these|the)\s+(?:todos?|placeholders?|missing\s+citations?|citations?|references?|occurrences|instances)\b"
+    r"|\b(?:todos?|placeholders?)\s+(?:in|throughout|across)\s+(?:the\s+)?(?:text|file|document|manuscript|paper|thesis|chapter|\S+\.tex)\b"
     r"|(?:update|replace|change|fix|check|find|rename|move)\s+all\b"
     r"|all\s+(?:occurrences|instances|paths|links|references|files|images|figures|citations|todos?|placeholders?)\b"
     r")\b",

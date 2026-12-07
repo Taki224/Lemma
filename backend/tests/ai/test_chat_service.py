@@ -4867,3 +4867,47 @@ async def test_cycle3_unified_diff_windows_overlapping_inserts_cleaned_fallbacks
         assert fb_turn.hunks[0].replacement_text == "OMEGA"
     finally:
         await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_extract_hunks_anchors_unique_single_line_substring_preserving_prefix(
+    tmp_path: Path,
+) -> None:
+    _, _, _, chat_service, http_client = _setup_services(tmp_path, "unused")
+    try:
+        full_line = (
+            "In an agentic loop, the model iteratively reasons, calls a tool, "
+            "receiving an observation from an external environment, and revising its plan. "
+            "% TODO: Verify citation for ReAct"
+        )
+        file_text = f"\\section{{Intro}}\n{full_line}\nNext line.\n"
+        reply = (
+            "<<<<<<< SEARCH\n"
+            "receiving an observation from an external environment, and revising its plan. "
+            "% TODO: Verify citation for ReAct\n"
+            "=======\n"
+            "receiving an observation from an external environment, and revising its plan~\\cite{yao_react_2023}.\n"
+            ">>>>>>> REPLACE\n"
+        )
+        hunks, skipped = chat_service._extract_hunks_from_response(
+            project_id="p",
+            response_text=reply,
+            file_path="thesis.tex",
+            file_text=file_text,
+            base_etag="etag",
+            selection=None,
+            bib_entries={},
+            staged_keys=set(),
+            search_windows=[(1, 3)],
+        )
+        assert skipped == 0
+        assert len(hunks) == 1
+        assert hunks[0].start_line == 2
+        assert hunks[0].end_line == 2
+        assert hunks[0].original_text == full_line
+        assert hunks[0].replacement_text == (
+            "In an agentic loop, the model iteratively reasons, calls a tool, "
+            "receiving an observation from an external environment, and revising its plan~\\cite{yao_react_2023}."
+        )
+    finally:
+        await http_client.aclose()
