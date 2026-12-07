@@ -124,10 +124,17 @@ def _strip_line_prefixes(anchor: str) -> str:
     return re.sub(r"(?m)^\s*\d+\|\s?", "", anchor)
 
 
+_BIB_RESOURCE_RE = re.compile(
+    r"\\(?:addbibresource|bibliography)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}"
+)
+REVIEWER_TIMEOUT_SECONDS = 50.0
+
+
 def _resolve_manuscript_files(project_dir: Path, root_tex: str) -> list[Path]:
-    """Traverse root_tex and all \\input{}/\\include{} dependencies within project_dir."""
+    """Traverse root_tex, \\input{}/\\include{} dependencies, and .bib files within project_dir."""
     root_path = (project_dir / root_tex).resolve()
-    if not root_path.is_relative_to(project_dir.resolve()) or not root_path.is_file():
+    project_root = project_dir.resolve()
+    if not root_path.is_relative_to(project_root) or not root_path.is_file():
         return []
 
     collected: list[Path] = []
@@ -140,6 +147,9 @@ def _resolve_manuscript_files(project_dir: Path, root_tex: str) -> list[Path]:
             continue
         visited.add(curr)
         collected.append(curr)
+
+        if curr.suffix.lower() == ".bib":
+            continue
 
         try:
             content = curr.read_text(encoding="utf-8", errors="replace")
@@ -164,17 +174,51 @@ def _resolve_manuscript_files(project_dir: Path, root_tex: str) -> list[Path]:
             for cand in candidates:
                 try:
                     cand_res = cand.resolve()
-                    if cand_res.is_relative_to(project_dir.resolve()) and cand_res.is_file():
+                    if cand_res.is_relative_to(project_root) and cand_res.is_file():
                         if cand_res not in visited and cand_res not in queue:
                             queue.append(cand_res)
                         break
                 except (OSError, ValueError):
                     continue
 
+        for bib_match in _BIB_RESOURCE_RE.finditer(content):
+            for raw_bib in bib_match.group(1).split(","):
+                target = raw_bib.strip()
+                if not target:
+                    continue
+                bib_candidates = [curr.parent / target, project_dir / target]
+                if not Path(target).suffix:
+                    bib_candidates = [
+                        curr.parent / f"{target}.bib",
+                        project_dir / f"{target}.bib",
+                        *bib_candidates,
+                    ]
+                for cand in bib_candidates:
+                    try:
+                        cand_res = cand.resolve()
+                        if cand_res.is_relative_to(project_root) and cand_res.is_file():
+                            if cand_res not in visited and cand_res not in queue:
+                                queue.append(cand_res)
+                            break
+                    except (OSError, ValueError):
+                        continue
+
+    if not any(p.suffix.lower() == ".bib" for p in collected):
+        default_bib = (project_dir / "references.bib").resolve()
+        if default_bib.is_relative_to(project_root) and default_bib.is_file() and default_bib not in visited:
+            collected.append(default_bib)
+
     return collected
 
 
 def _read_pdf_page_count(pdf_path: Path) -> int:
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+
+        with pymupdf.open(pdf_path) as doc:
+            return len(doc)
+    except Exception:
+        pass
     try:
         import fitz  # type: ignore[import-not-found]
 
@@ -390,12 +434,20 @@ class TextReviewOrchestrator:
                 },
             ]
 
-            completion = await self.openrouter.complete(
-                model=assignment.model,
-                messages=prompt_messages,
-                max_tokens=4096,
-                session_id=effective_session_id,
-            )
+            try:
+                completion = await asyncio.wait_for(
+                    self.openrouter.complete(
+                        model=assignment.model,
+                        messages=prompt_messages,
+                        max_tokens=4096,
+                        session_id=effective_session_id,
+                    ),
+                    timeout=REVIEWER_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"Timed out after {int(REVIEWER_TIMEOUT_SECONDS)}s"
+                ) from exc
 
             parsed = extract_json_issue_list(completion.content)
 

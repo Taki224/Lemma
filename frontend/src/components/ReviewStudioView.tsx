@@ -188,8 +188,12 @@ export function ReviewStudioView({
         }),
       });
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: "Review run failed" }));
-        throw new Error(err.detail || "Review run failed");
+        const fallbackDetail =
+          res.status === 504
+            ? "Review run timed out (HTTP 504). Try a faster model or disable visual inspection."
+            : `Review run failed (HTTP ${res.status})`;
+        const err = await res.json().catch(() => ({ detail: fallbackDetail }));
+        throw new Error(err.detail || fallbackDetail);
       }
       const data = await res.json();
       if (!isMounted.current) return;

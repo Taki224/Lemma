@@ -176,8 +176,10 @@ async def run_project_review(
     )
 
     async def _run_visual() -> tuple[list[Any], str | None]:
-        if not target_pdf or not payload.vision_model:
+        if not payload.include_visual or not payload.vision_model:
             return [], None
+        if not target_pdf:
+            return [], "visual_layout_inspector: Compile the PDF first to run visual layout inspection."
         try:
             vis_issues = await visual_inspector.inspect_pages(
                 pdf_path=target_pdf,

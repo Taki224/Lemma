@@ -11,8 +11,17 @@ from app.ai.openrouter import OpenRouterClient
 from app.review_studio.text_review import ReviewIssue, Severity, extract_json_issue_list
 
 
+VISUAL_BATCH_TIMEOUT_SECONDS = 45.0
+
+
 def _open_pdf_doc(pdf_path: Path) -> Any:
-    """Open PDF document using pymupdf fitz."""
+    """Open PDF document using pymupdf (with fitz fallback)."""
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+
+        return pymupdf.open(pdf_path)
+    except Exception:
+        pass
     try:
         import fitz  # type: ignore[import-not-found]
 
@@ -117,18 +126,23 @@ class VisualPageInspector:
             ]
 
             async with sem:
-                completion = await openrouter.complete(
-                    model=vision_model,
-                    messages=prompt_messages,
-                    vision_images=png_images,
-                    max_tokens=4096,
-                    session_id=session_id,
-                )
+                try:
+                    completion = await asyncio.wait_for(
+                        openrouter.complete(
+                            model=vision_model,
+                            messages=prompt_messages,
+                            vision_images=png_images,
+                            max_tokens=4096,
+                            session_id=session_id,
+                        ),
+                        timeout=VISUAL_BATCH_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Visual batch ({page_scope}) timed out after {int(VISUAL_BATCH_TIMEOUT_SECONDS)}s"
+                    ) from exc
 
-            try:
-                parsed = extract_json_issue_list(completion.content)
-            except ValueError:
-                return []
+            parsed = extract_json_issue_list(completion.content)
 
             batch_issues: list[ReviewIssue] = []
             for item in parsed:
