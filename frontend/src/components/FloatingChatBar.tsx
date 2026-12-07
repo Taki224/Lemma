@@ -156,6 +156,15 @@ function isFuzzyHunkMatch(
   ) {
     return true;
   }
+  if (
+    normSearch !== "" &&
+    (hOrig.includes(normSearch) || collapseWhitespace(hOrig).includes(collapseWhitespace(normSearch))) &&
+    (normReplace === "" ||
+      hRepl.includes(normReplace) ||
+      collapseWhitespace(hRepl).includes(collapseWhitespace(normReplace)))
+  ) {
+    return true;
+  }
   return false;
 }
 
