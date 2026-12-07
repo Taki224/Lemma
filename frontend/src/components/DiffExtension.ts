@@ -885,6 +885,48 @@ export interface AcceptHunkResult {
   conflictServerContent?: string;
 }
 
+export function applyHunkToDocumentText(
+  currentDoc: string,
+  hunk: ProposedHunkItem
+): { ok: true; updatedDoc: string } | { ok: false; reason: string } {
+  if (hunk.unknown_cite_keys.length > 0) {
+    return {
+      ok: false,
+      reason: `Blocked due to unknown citation key(s): ${hunk.unknown_cite_keys.join(", ")}`,
+    };
+  }
+  const anchor = resolveHunkAnchor(currentDoc, hunk);
+  if (!anchor.found) {
+    return {
+      ok: false,
+      reason: "Original text was modified in the buffer; cannot anchor diff hunk safely.",
+    };
+  }
+  const finalReplacement = normalizeLineEndings(hunk.replacement_text);
+  let deleteFrom = anchor.from;
+  let deleteTo = anchor.to;
+  if (
+    finalReplacement === "" &&
+    anchor.to > anchor.from &&
+    currentDoc[anchor.to - 1] !== "\n" &&
+    (anchor.from === 0 || currentDoc[anchor.from - 1] === "\n") &&
+    (anchor.to === currentDoc.length || currentDoc[anchor.to] === "\n")
+  ) {
+    if (anchor.to < currentDoc.length && currentDoc[anchor.to] === "\n") {
+      deleteTo += 1;
+    } else if (anchor.from > 0 && currentDoc[anchor.from - 1] === "\n") {
+      deleteFrom -= 1;
+    }
+  }
+  return {
+    ok: true,
+    updatedDoc:
+      currentDoc.slice(0, deleteFrom) +
+      finalReplacement +
+      currentDoc.slice(deleteTo),
+  };
+}
+
 export async function acceptProposedHunk(
   options: AcceptHunkOptions
 ): Promise<AcceptHunkResult> {

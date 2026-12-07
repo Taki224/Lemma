@@ -160,6 +160,20 @@ def test_classifier_turn_chat_only() -> None:
     )
     assert t2_draft.tier == 2
 
+    # Chat-only Q&A quoting `% TODO: Verify citation` or `\cite{...}` / `\nocite{*}` -> Tier 1 (not Tier 3)
+    todo_audit_reply = (
+        "No EAGLE-3 entry exists in references.bib. Obtain it from the primary source "
+        "and insert a `% TODO: Verify citation` placeholder until checked. "
+        "In standard LaTeX, entries appear when referenced via `\\cite{...}` or `\\nocite{*}`."
+    )
+    t1_todo_audit = classify_turn(
+        profile_id="explain",
+        user_prompt="Are there still TODOs remaining?",
+        reply=todo_audit_reply,
+    )
+    assert t1_todo_audit.tier == 1
+    assert t1_todo_audit.flags.has_citations is False
+
 
 def test_audit_log_store_and_hidden_from_file_tree(tmp_path: Path) -> None:
     settings = bootstrap_data_dir(tmp_path / "data")

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   type IntegrityAssessmentItem,
   type ProposedHunkItem,
@@ -226,13 +226,41 @@ function matchEditsToHunks(
   return { matchedByPartIdx, usedHunkIndices };
 }
 
+interface EditCardActionProps {
+  hunk?: ProposedHunkItem | null;
+  isPending?: boolean;
+  isBusy?: boolean;
+  decision?: "accepted" | "rejected" | null;
+  error?: string | null;
+  onAccept?: (hunk: ProposedHunkItem) => void;
+  onReject?: (hunkId: string) => void;
+}
+
 function renderEditCard(
   key: React.Key,
   originalText: string,
   replacementText: string,
   applied: boolean,
-  filePath?: string
+  filePath?: string,
+  actions?: EditCardActionProps
 ): React.ReactElement {
+  const hunk = actions?.hunk ?? null;
+  const decision = actions?.decision ?? null;
+  const isPending = Boolean(actions?.isPending && hunk && !decision);
+  const isBusy = Boolean(actions?.isBusy);
+  const hasUnknownCites = Boolean(hunk && hunk.unknown_cite_keys && hunk.unknown_cite_keys.length > 0);
+  const showButtons = Boolean(applied && isPending && (actions?.onAccept || actions?.onReject));
+
+  let hintText = applied ? "Review in editor" : "Not applied — could not match file";
+  let hintClass = applied ? "lemma-chat-edit-hint" : "lemma-chat-edit-hint is-skipped";
+  if (decision === "accepted") {
+    hintText = "Accepted";
+    hintClass = "lemma-chat-edit-hint is-accepted";
+  } else if (decision === "rejected") {
+    hintText = "Rejected";
+    hintClass = "lemma-chat-edit-hint is-skipped";
+  }
+
   return (
     <details
       key={key}
@@ -250,10 +278,52 @@ function renderEditCard(
           <span className="is-removed">−{lineCount(originalText)}</span>
           <span className="is-added">+{lineCount(replacementText)}</span>
         </span>
-        <span className={applied ? "lemma-chat-edit-hint" : "lemma-chat-edit-hint is-skipped"}>
-          {applied ? "Review in editor" : "Not applied — could not match file"}
-        </span>
+        {showButtons && hunk ? (
+          <span className="lemma-chat-edit-actions">
+            {actions?.onAccept && (
+              <button
+                type="button"
+                className="lemma-chat-edit-btn lemma-chat-edit-btn-accept"
+                disabled={isBusy || hasUnknownCites}
+                title={
+                  hasUnknownCites
+                    ? `Unknown citation key(s): ${hunk.unknown_cite_keys.join(", ")} — review in editor`
+                    : "Accept and apply this edit"
+                }
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  actions.onAccept?.(hunk);
+                }}
+              >
+                {isBusy ? "Applying…" : "Accept"}
+              </button>
+            )}
+            {actions?.onReject && (
+              <button
+                type="button"
+                className="lemma-chat-edit-btn lemma-chat-edit-btn-reject"
+                disabled={isBusy}
+                title="Dismiss this edit"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  actions.onReject?.(hunk.hunk_id);
+                }}
+              >
+                Reject
+              </button>
+            )}
+          </span>
+        ) : (
+          <span className={hintClass}>{hintText}</span>
+        )}
       </summary>
+      {actions?.error && (
+        <div className="lemma-chat-edit-error" role="alert">
+          {actions.error}
+        </div>
+      )}
       <pre className="lemma-chat-code is-wrapped">
         <code>{replacementText || "(Delete highlighted lines)"}</code>
       </pre>
@@ -264,15 +334,76 @@ function renderEditCard(
 function AssistantReply({
   content,
   hunks,
+  pendingHunkIds,
+  onAcceptHunk,
+  onRejectHunk,
 }: {
   content: string;
   hunks?: ProposedHunkItem[];
+  pendingHunkIds?: Set<string>;
+  onAcceptHunk?: (hunk: ProposedHunkItem) => Promise<string | null>;
+  onRejectHunk?: (hunkId: string) => void;
 }): React.ReactElement {
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [decisions, setDecisions] = useState<Record<string, "accepted" | "rejected">>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+
+  const handleAccept = useCallback(
+    async (hunk: ProposedHunkItem) => {
+      if (!onAcceptHunk) return;
+      const id = hunk.hunk_id;
+      setBusyIds((prev) => new Set(prev).add(id));
+      setErrors((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      try {
+        const err = await onAcceptHunk(hunk);
+        if (err) {
+          setErrors((prev) => ({ ...prev, [id]: err }));
+        } else {
+          setDecisions((prev) => ({ ...prev, [id]: "accepted" }));
+        }
+      } finally {
+        setBusyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [onAcceptHunk]
+  );
+
+  const handleReject = useCallback(
+    (hunkId: string) => {
+      onRejectHunk?.(hunkId);
+      setDecisions((prev) => ({ ...prev, [hunkId]: "rejected" }));
+    },
+    [onRejectHunk]
+  );
+
   const parts = splitAssistantReply(content);
   const { matchedByPartIdx, usedHunkIndices } =
     hunks !== undefined
       ? matchEditsToHunks(parts, hunks)
       : { matchedByPartIdx: new Map<number, ProposedHunkItem>(), usedHunkIndices: new Set<number>() };
+
+  const buildActions = (hunk: ProposedHunkItem | null): EditCardActionProps | undefined => {
+    if (!hunk || (!onAcceptHunk && !onRejectHunk)) return undefined;
+    const id = hunk.hunk_id;
+    return {
+      hunk,
+      isPending: pendingHunkIds ? pendingHunkIds.has(id) : true,
+      isBusy: busyIds.has(id),
+      decision: decisions[id] ?? null,
+      error: errors[id] ?? null,
+      onAccept: onAcceptHunk ? (h) => void handleAccept(h) : undefined,
+      onReject: onRejectHunk ? handleReject : undefined,
+    };
+  };
 
   const renderedParts = parts.map((part, idx) => {
     if (part.type === "code") {
@@ -290,7 +421,8 @@ function AssistantReply({
         part.search,
         part.replace,
         applied,
-        matched?.file_path
+        matched?.file_path,
+        buildActions(matched)
       );
     }
     if (part.type === "incomplete_edit") {
@@ -315,7 +447,8 @@ function AssistantReply({
           h.original_text,
           h.replacement_text,
           true,
-          h.file_path
+          h.file_path,
+          buildActions(h)
         )
       )}
     </div>
@@ -409,6 +542,9 @@ export interface FloatingChatBarProps {
   hasOpenRouterKey?: boolean;
   csrfToken?: string;
   academicIntegrityMode?: boolean;
+  pendingHunks?: ProposedHunkItem[];
+  onAcceptHunk?: (hunk: ProposedHunkItem) => Promise<string | null>;
+  onRejectHunk?: (hunkId: string) => void;
   onIntegrityLogUpdated?: () => void;
   onSelectedModelChange?: (model: { id: string; name: string; provider: string } | null) => void;
 }
@@ -564,6 +700,9 @@ export function FloatingChatBar({
   hasOpenRouterKey = true,
   csrfToken,
   academicIntegrityMode = false,
+  pendingHunks,
+  onAcceptHunk,
+  onRejectHunk,
   onIntegrityLogUpdated,
   onSelectedModelChange,
 }: FloatingChatBarProps): React.ReactElement {
@@ -581,6 +720,11 @@ export function FloatingChatBar({
   const [loggingDisclosure, setLoggingDisclosure] = useState<boolean>(false);
   const [disclosureLoggedNotice, setDisclosureLoggedNotice] = useState<boolean>(false);
   const [privacyBannerDismissed, setPrivacyBannerDismissed] = useState<boolean>(false);
+
+  const pendingHunkIds = useMemo(
+    () => (pendingHunks ? new Set(pendingHunks.map((h) => h.hunk_id)) : undefined),
+    [pendingHunks]
+  );
 
   const selectedModelInfo = models.find((m) => m.id === selectedModel) ?? null;
   const isLocalModel = selectedModelInfo?.provider === "local";
@@ -1544,7 +1688,13 @@ export function FloatingChatBar({
                     {msg.content}
                   </p>
                 ) : (
-                  <AssistantReply content={msg.content} hunks={msg.hunks} />
+                  <AssistantReply
+                    content={msg.content}
+                    hunks={msg.hunks}
+                    pendingHunkIds={pendingHunkIds}
+                    onAcceptHunk={onAcceptHunk}
+                    onRejectHunk={onRejectHunk}
+                  />
                 )}
               </div>
             );

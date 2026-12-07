@@ -11,6 +11,7 @@ import { PdfPreview, type ForwardHighlightBox } from "./components/PdfPreview";
 import { FloatingChatBar } from "./components/FloatingChatBar";
 import {
   type ProposedHunkItem,
+  applyHunkToDocumentText,
   createFetchTimeout,
   encodeProjectFileUrl,
   normalizeFilePath,
@@ -316,6 +317,103 @@ export function App(): React.ReactElement {
     } catch {
       // Non-blocking audit log failure
     }
+  };
+
+  const resolveHunkById = useCallback(
+    (hunkId: string) => {
+      setManualHunks((prev) => prev.filter((h) => h.hunk_id !== hunkId));
+      if (agentRun.resolveAnyHunk) {
+        agentRun.resolveAnyHunk(hunkId);
+      } else if (activeProjectIdRef.current && activeChatIdRef.current) {
+        agentRun.resolveChatHunk(activeProjectIdRef.current, activeChatIdRef.current, hunkId);
+      }
+    },
+    [agentRun]
+  );
+
+  const handleAcceptHunkFromChat = async (hunk: ProposedHunkItem): Promise<string | null> => {
+    const projectId = activeProjectIdRef.current;
+    if (!projectId) return "No active project.";
+    if (githubBusy || githubReloadBlocked) {
+      return "Editor is currently read-only.";
+    }
+    const targetPath = hunk.file_path;
+    return enqueueProjectFileMutation(projectId, targetPath, async () => {
+      const normTarget = normalizeFilePath(targetPath);
+      const isCurrentActive = normalizeFilePath(activeFileRef.current) === normTarget;
+      let currentDoc = "";
+      let currentEtag = "";
+
+      if (isCurrentActive && dirtyBuffers[targetPath] !== undefined) {
+        currentDoc = dirtyBuffers[targetPath];
+        currentEtag = fileEtag || "";
+      } else {
+        const res = await fetch(encodeProjectFileUrl(projectId, targetPath));
+        if (!res.ok) {
+          return `Could not load ${targetPath} (HTTP ${res.status}).`;
+        }
+        const payload = await res.json();
+        currentDoc = typeof payload.content === "string" ? payload.content : "";
+        currentEtag = typeof payload.etag === "string" ? payload.etag : "";
+      }
+
+      const applied = applyHunkToDocumentText(currentDoc, hunk);
+      if (!applied.ok) {
+        return applied.reason;
+      }
+
+      const activeCsrf = resolveSharedCsrfToken(csrfToken);
+      const { signal, cleanup } = createFetchTimeout(30000);
+      try {
+        const putRes = await fetch(encodeProjectFileUrl(projectId, targetPath), {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": activeCsrf,
+          },
+          body: JSON.stringify({
+            content: applied.updatedDoc,
+            expected_etag: currentEtag || hunk.base_etag,
+          }),
+          signal,
+        });
+        if (!putRes.ok) {
+          if (putRes.status === 409) {
+            return "File changed on disk; please review this edit in the editor.";
+          }
+          const errBody = await putRes.json().catch(() => ({}));
+          return errBody.detail || `Could not save edit (HTTP ${putRes.status}).`;
+        }
+        const savedPayload = await putRes.json().catch(() => ({}));
+        const newEtag =
+          typeof savedPayload.etag === "string" ? savedPayload.etag : currentEtag;
+        if (newEtag) {
+          recordKnownFileSave(projectId, targetPath, newEtag);
+        }
+        setDirtyBuffers((prev) => {
+          if (!(targetPath in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetPath];
+          return next;
+        });
+        if (
+          activeProjectIdRef.current === projectId &&
+          normalizeFilePath(activeFileRef.current) === normTarget
+        ) {
+          if (newEtag) setFileEtag(newEtag);
+          setFileContent(applied.updatedDoc);
+          setFileContentPath(targetPath);
+          setEditorReloadKey((k) => k + 1);
+        }
+        void handleHunkAccepted(hunk);
+        resolveHunkById(hunk.hunk_id);
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : "Could not apply this edit.";
+      } finally {
+        cleanup();
+      }
+    });
   };
   const [toolsOpen, setToolsOpen] = useState<boolean>(false);
   const toolsRef = useRef<HTMLDivElement | null>(null);
@@ -2131,6 +2229,9 @@ export function App(): React.ReactElement {
                     hasOpenRouterKey={hasOpenRouterKey}
                     csrfToken={csrfToken}
                     academicIntegrityMode={Boolean(activeProject?.academic_integrity_mode)}
+                    pendingHunks={proposedHunks}
+                    onAcceptHunk={handleAcceptHunkFromChat}
+                    onRejectHunk={resolveHunkById}
                     onIntegrityLogUpdated={() => {
                       if (activeProject) loadIntegrityLogCount(activeProject.project_id);
                     }}
