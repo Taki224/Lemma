@@ -4980,3 +4980,63 @@ async def test_apply_patch_skips_deepseek_and_falls_back_when_no_operations_on_e
         assert turn.hunks[0].replacement_text == "alpha~\\cite{doe2024}"
     finally:
         await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_agent_turn_index_mode_retries_malformed_step1_and_loads_active_file_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.ai.openrouter import CompletionResult, OpenRouterFinishError
+
+    _, _, project_service, chat_service, http_client = _setup_services(tmp_path, "unused")
+    try:
+        meta = project_service.create_project("IndexStep1Fallback")
+        long_main = (
+            "\n".join(
+                ["\\documentclass{article}", "\\begin{document}"]
+                + [f"Line {i}." for i in range(3, 250)]
+                + ["\\end{document}"]
+            )
+            + "\n"
+        )
+        project_service.write_file(meta.project_id, "thesis.tex", long_main, expected_etag=None)
+        chat = chat_service.create_chat(meta.project_id, title="GeminiStep1")
+
+        calls: list[dict] = []
+
+        async def fake_complete(**kwargs):
+            calls.append(kwargs)
+            if len(calls) <= 2:
+                # Both initial Step 1 and its single retry fail with MALFORMED_FUNCTION_CALL
+                raise OpenRouterFinishError(
+                    "malformed",
+                    native_finish_reason="MALFORMED_FUNCTION_CALL",
+                )
+            # Final answer step must receive verbatim active file text in working_notes
+            final_user = kwargs["messages"][-1]["content"]
+            assert "Line 240." in final_user
+            return CompletionResult(
+                content="<<<<<<< SEARCH\nLine 240.\n=======\nLine 240 updated.\n>>>>>>> REPLACE",
+                model="google/gemini-4-hydrogen",
+                prompt_tokens=10,
+                completion_tokens=15,
+                cost_usd=0.0,
+                reservation_id="final-1",
+                finish_reason="stop",
+            )
+
+        monkeypatch.setattr(chat_service.openrouter, "complete", fake_complete)
+        res = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Update Line 240 in thesis.tex.",
+            model="google/gemini-4-hydrogen",
+            profile_id="writing",
+            active_file="thesis.tex",
+        )
+        assert len(calls) == 3  # Step 1 + 1 retry + final answer
+        assert len(res.hunks) == 1
+        assert res.hunks[0].replacement_text == "Line 240 updated."
+    finally:
+        await http_client.aclose()
