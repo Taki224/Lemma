@@ -8,7 +8,7 @@ from typing import Any, Literal, Sequence
 IntegrityTier = Literal[1, 2, 3]
 
 _CITE_CMD_RE = re.compile(
-    r"\\(?:cite|citep|citet|autocite|parencite|textcite|footcite|nocite)[a-zA-Z*]*\s*(?:\[[^\]]*\]\s*)*\{[^}]+\}"
+    r"\\(?:cite|citep|citet|autocite|parencite|textcite|footcite|nocite)[a-zA-Z*]*\s*(?:\[[^\]]*\]\s*)*\{[^}]*[A-Za-z0-9][^}]*\}"
 )
 _BIBTEX_ENTRY_RE = re.compile(
     r"@(?:article|inproceedings|proceedings|book|incollection|phdthesis|mastersthesis|techreport|misc|unpublished)\s*[{(]",
@@ -99,6 +99,7 @@ def _detect_citation_signals(
     *,
     cite_keys: Sequence[str] = (),
     unknown_cite_keys: Sequence[str] = (),
+    include_todo_placeholder: bool = True,
 ) -> tuple[bool, bool]:
     has_unknown = bool(unknown_cite_keys)
     has_citations = bool(
@@ -107,7 +108,7 @@ def _detect_citation_signals(
         or _CITE_CMD_RE.search(text or "")
         or _BIBTEX_ENTRY_RE.search(text or "")
         or _DOI_RE.search(text or "")
-        or _TODO_VERIFY_CITE_RE.search(text or "")
+        or (include_todo_placeholder and _TODO_VERIFY_CITE_RE.search(text or ""))
     )
     return has_citations, has_unknown
 
@@ -298,7 +299,9 @@ def classify_turn(
     # Chat-only turn (no proposed hunks)
     reasons = []
     reply_words = _prose_words(reply)
-    has_citations, has_unknown = _detect_citation_signals(reply)
+    has_citations, has_unknown = _detect_citation_signals(
+        reply, include_todo_placeholder=False
+    )
 
     substantive_prose = False
     proportionality_nudge = False

@@ -3074,6 +3074,60 @@ dialog.lemma-github-dialog {
   white-space: nowrap;
 }
 
+.lemma-chat-edit-hint.is-accepted {
+  color: var(--accent-green-text);
+  font-weight: 500;
+}
+
+.lemma-chat-edit-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lemma-chat-edit-btn {
+  padding: 2px 8px;
+  border-radius: var(--radius-sm, 4px);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.lemma-chat-edit-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.lemma-chat-edit-btn-accept {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+  color: var(--accent-green-text);
+}
+
+.lemma-chat-edit-btn-accept:hover:not(:disabled) {
+  background: rgba(34, 197, 94, 0.24);
+}
+
+.lemma-chat-edit-btn-reject:hover:not(:disabled) {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--accent-red-text);
+}
+
+.lemma-chat-edit-error {
+  margin: 0 8px 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm, 4px);
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--accent-red-text);
+  font-size: 11px;
+}
+
 .lemma-chat-typing {
   display: inline-flex;
   gap: 4px;
