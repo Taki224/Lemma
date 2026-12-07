@@ -1570,6 +1570,26 @@ test("test_fuzzy_ellipsis_edit_blocks_match_hunks_without_duplication_and_exact_
   );
   expect(direct?.hunk_id).toBe("h-ellipsis");
 
+  // Sub-line anchored hunk (backend expanded to full unwrapped paragraph line) pairs inline.
+  const sublineHunk = {
+    ...expandedHunk,
+    hunk_id: "h-subline",
+    original_text:
+      "Here, an agentic trace means the recorded sequence. These workflows increase inference. % TODO",
+    replacement_text:
+      "Here, an agentic trace means the recorded sequence. These workflows increase inference~\\cite{schwartz_green_2020}.",
+  };
+  const sublineUsed = new Set<number>();
+  const sublineMatch = matchEditToHunk(
+    {
+      search: "These workflows increase inference. % TODO",
+      replace: "These workflows increase inference~\\cite{schwartz_green_2020}.",
+    },
+    [sublineHunk],
+    sublineUsed
+  );
+  expect(sublineMatch?.hunk_id).toBe("h-subline");
+
   global.fetch = vi.fn(async (input: RequestInfo | URL) => {
     if (String(input) === "/api/projects/p1/chats/c1/messages") {
       return jsonResponse({
