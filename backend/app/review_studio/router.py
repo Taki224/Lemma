@@ -136,48 +136,70 @@ async def run_project_review(
     snapshot_sha = snapshot_info.commit_sha if snapshot_info else "unknown"
     review_session_id = f"review:{project_id}:{secrets.token_hex(8)}"[:256]
 
+    target_pdf: Path | None = None
+    if payload.include_visual and payload.vision_model:
+        build_dir = (project_dir / ".build").resolve()
+        root_name = Path(root_tex).name
+        root_stem = root_name[:-4] if root_name.endswith(".tex") else Path(root_name).stem
+        for cand in (build_dir / f"{root_stem}.pdf", build_dir / "main.pdf"):
+            if cand.resolve().is_relative_to(build_dir) and cand.is_file():
+                target_pdf = cand
+                break
+
+    # Validate spend caps and confirmation gate before launching parallel text + visual tasks
     try:
-        text_res = await orchestrator.run_parallel_reviewers(
+        est = orchestrator.estimate_review_run(
             project_dir=project_dir,
             root_tex=root_tex,
             assignments=assignments,
-            confirm_high_cost=payload.confirm_high_cost,
+            include_visual=bool(target_pdf and payload.vision_model),
             settings=settings,
-            session_id=review_session_id,
-            academic_integrity_mode=bool(getattr(project, "academic_integrity_mode", False)),
+            vision_model=payload.vision_model,
         )
+        if est.requires_confirmation and not payload.confirm_high_cost:
+            raise ConfirmationRequiredError(
+                f"Estimated review cost ${est.estimated_usd:.4f} requires explicit user confirmation."
+            )
     except ConfirmationRequiredError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SpendCapExceededError as exc:
         raise HTTPException(status_code=402, detail=str(exc)) from exc
 
-    all_issues = list(text_res.issues)
+    text_task = orchestrator.run_parallel_reviewers(
+        project_dir=project_dir,
+        root_tex=root_tex,
+        assignments=assignments,
+        confirm_high_cost=payload.confirm_high_cost,
+        settings=settings,
+        session_id=review_session_id,
+        academic_integrity_mode=bool(getattr(project, "academic_integrity_mode", False)),
+    )
 
-    if payload.include_visual and payload.vision_model:
-        build_dir = (project_dir / ".build").resolve()
-        root_name = Path(root_tex).name
-        root_stem = root_name[:-4] if root_name.endswith(".tex") else Path(root_name).stem
-        candidates = [
-            build_dir / f"{root_stem}.pdf",
-            build_dir / "main.pdf",
-        ]
-        target_pdf: Path | None = None
-        for cand in candidates:
-            if cand.resolve().is_relative_to(build_dir) and cand.is_file():
-                target_pdf = cand
-                break
+    async def _run_visual() -> tuple[list[Any], str | None]:
+        if not target_pdf or not payload.vision_model:
+            return [], None
+        try:
+            vis_issues = await visual_inspector.inspect_pages(
+                pdf_path=target_pdf,
+                vision_model=payload.vision_model,
+                openrouter=request.app.state.openrouter_client,
+                session_id=review_session_id,
+            )
+            return vis_issues, None
+        except Exception as exc:
+            return [], f"visual_layout_inspector ({payload.vision_model}): {exc}"
 
-        if target_pdf:
-            try:
-                vis_issues = await visual_inspector.inspect_pages(
-                    pdf_path=target_pdf,
-                    vision_model=payload.vision_model,
-                    openrouter=request.app.state.openrouter_client,
-                    session_id=review_session_id,
-                )
-                all_issues.extend(vis_issues)
-            except Exception:
-                pass
+    try:
+        text_res, (vis_issues, vis_err) = await asyncio.gather(text_task, _run_visual())
+    except ConfirmationRequiredError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SpendCapExceededError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
+
+    all_issues = list(text_res.issues) + list(vis_issues)
+    failed_reviewers = list(text_res.failed_reviewers)
+    if vis_err:
+        failed_reviewers.append(vis_err)
 
     report_path = report_store.save_report(
         project_dir=project_dir,
@@ -189,7 +211,7 @@ async def run_project_review(
         "report_id": report_path.stem,
         "snapshot_sha": snapshot_sha,
         "issues": [asdict(i) for i in all_issues],
-        "failed_reviewers": text_res.failed_reviewers,
+        "failed_reviewers": failed_reviewers,
     }
 
 
