@@ -132,7 +132,7 @@ class VisualPageInspector:
                             model=vision_model,
                             messages=prompt_messages,
                             vision_images=png_images,
-                            max_tokens=4096,
+                            max_tokens=8192,
                             session_id=session_id,
                         ),
                         timeout=VISUAL_BATCH_TIMEOUT_SECONDS,

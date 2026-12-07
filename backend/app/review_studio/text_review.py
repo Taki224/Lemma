@@ -439,7 +439,7 @@ class TextReviewOrchestrator:
                     self.openrouter.complete(
                         model=assignment.model,
                         messages=prompt_messages,
-                        max_tokens=4096,
+                        max_tokens=16384,
                         session_id=effective_session_id,
                     ),
                     timeout=REVIEWER_TIMEOUT_SECONDS,
@@ -448,6 +448,10 @@ class TextReviewOrchestrator:
                 raise TimeoutError(
                     f"Timed out after {int(REVIEWER_TIMEOUT_SECONDS)}s"
                 ) from exc
+
+            if not (completion.content or "").strip():
+                reason = completion.finish_reason or "unknown"
+                raise ValueError(f"Model returned an empty review response (finish_reason={reason})")
 
             parsed = extract_json_issue_list(completion.content)
 
