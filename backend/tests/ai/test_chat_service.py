@@ -2358,7 +2358,7 @@ async def test_run_agent_turn_search_sanitizes_preview_quote_markers(
 async def test_run_agent_turn_uses_expanded_final_max_tokens_and_guards_truncated_search_block(
     tmp_path: Path,
 ) -> None:
-    from app.ai.chat_service import CHAT_FINAL_MAX_TOKENS
+    from app.ai.chat_service import CHAT_FINAL_MAX_CONTINUATIONS, CHAT_FINAL_MAX_TOKENS
 
     captured: list[dict[str, Any]] = []
     truncated_reply = (
@@ -2370,13 +2370,14 @@ async def test_run_agent_turn_uses_expanded_final_max_tokens_and_guards_truncate
     responses = iter([
         json.dumps({"finding": "Done", "action": "answer"}),
         truncated_reply,
+        *([" still truncated"] * CHAT_FINAL_MAX_CONTINUATIONS),
     ])
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content.decode("utf-8"))
         captured.append(payload)
         content = next(responses)
-        is_final = len(captured) == 2
+        is_final = len(captured) >= 2
         return httpx.Response(
             200,
             json={
@@ -2415,6 +2416,7 @@ async def test_run_agent_turn_uses_expanded_final_max_tokens_and_guards_truncate
             profile_id="writing",
             active_file="main.tex",
         )
+        assert len(captured) == 2 + CHAT_FINAL_MAX_CONTINUATIONS
         assert captured[1]["max_tokens"] == CHAT_FINAL_MAX_TOKENS
         assert turn.hunks == []
         assert "<<<<<<< SEARCH" not in turn.reply
@@ -2425,6 +2427,268 @@ async def test_run_agent_turn_uses_expanded_final_max_tokens_and_guards_truncate
         assert not any(
             m.role == "status" and "Proposed an edit" in m.content for m in stored
         )
+    finally:
+        await custom_http.aclose()
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_continue_completes_truncated_prose_and_trims_overlap(
+    tmp_path: Path,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    scripted = iter([
+        (json.dumps({"finding": "Done", "action": "answer"}), "stop"),
+        (
+            "Adding breakpoints after `Llama-`, `3.1-`/`3.2-`, and `8B-",
+            "length",
+        ),
+        (
+            "3.1-`/`3.2-`, and `8B-Instruct` resolves the overfull box.",
+            "stop",
+        ),
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        captured.append(payload)
+        content, finish_reason = next(scripted)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": content}, "finish_reason": finish_reason}
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 40},
+            },
+        )
+
+    _, _, project_service, chat_service, http_client = _setup_scripted_services(
+        tmp_path, lambda _payload: "", []
+    )
+    custom_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    )
+    chat_service.openrouter._http_client = custom_http
+
+    try:
+        meta = project_service.create_project("AutoContinueProse")
+        project_service.write_file(meta.project_id, "main.tex", "Hello world.\n")
+        chat = chat_service.create_chat(meta.project_id, title="Continue")
+        turn = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Explain the fix.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+            on_event=events.append,
+        )
+        assert len(captured) == 3
+        assert captured[2]["reasoning"] == {"effort": "low"}
+        assert turn.reply == (
+            "Adding breakpoints after `Llama-`, `3.1-`/`3.2-`, and `8B-Instruct` "
+            "resolves the overfull box."
+        )
+        assert "output token limit" not in turn.reply
+        assert any(
+            evt.get("type") == "status" and "continuing" in str(evt.get("content", "")).lower()
+            for evt in events
+        )
+    finally:
+        await custom_http.aclose()
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_continue_recovers_truncated_search_replace_block_into_hunk(
+    tmp_path: Path,
+) -> None:
+    scripted = iter([
+        (json.dumps({"finding": "Done", "action": "answer"}), "stop"),
+        (
+            "Updated the line.\n\n"
+            "<<<<<<< SEARCH\n"
+            "\\section{Summary of Findings}\n"
+            "Lorem ipsum dolor",
+            "length",
+        ),
+        (
+            " sit amet.\n"
+            "=======\n"
+            "\\section{Summary of Findings}\n"
+            "Lorem ipsum dolor sit amet, revised.\n"
+            ">>>>>>> REPLACE\n",
+            "stop",
+        ),
+    ])
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        content, finish_reason = next(scripted)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": content}, "finish_reason": finish_reason}
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 40},
+            },
+        )
+
+    _, _, project_service, chat_service, http_client = _setup_scripted_services(
+        tmp_path, lambda _payload: "", []
+    )
+    custom_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    )
+    chat_service.openrouter._http_client = custom_http
+
+    try:
+        meta = project_service.create_project("AutoContinueEdit")
+        project_service.write_file(
+            meta.project_id,
+            "main.tex",
+            "\\section{Summary of Findings}\nLorem ipsum dolor sit amet.\n",
+        )
+        chat = chat_service.create_chat(meta.project_id, title="ContinueEdit")
+        turn = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Revise the summary sentence.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(turn.hunks) == 1
+        assert "revised" in turn.hunks[0].replacement_text
+        assert "output token limit" not in turn.reply
+    finally:
+        await custom_http.aclose()
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_continue_retries_with_reduced_reasoning_when_length_yields_empty_text(
+    tmp_path: Path,
+) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = iter([
+        (json.dumps({"finding": "Done", "action": "answer"}), "stop"),
+        ("", "length"),
+        ("Recovered concise answer.", "stop"),
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        captured.append(payload)
+        content, finish_reason = next(scripted)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": content}, "finish_reason": finish_reason}
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 40},
+            },
+        )
+
+    _, _, project_service, chat_service, http_client = _setup_scripted_services(
+        tmp_path, lambda _payload: "", []
+    )
+    custom_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    )
+    chat_service.openrouter._http_client = custom_http
+
+    try:
+        meta = project_service.create_project("EmptyLengthRetry")
+        project_service.write_file(meta.project_id, "main.tex", "Hello.\n")
+        chat = chat_service.create_chat(meta.project_id, title="EmptyRetry")
+        turn = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Summarize.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert len(captured) == 3
+        assert captured[2]["reasoning"] == {"effort": "low"}
+        # Original prompt retried without appending an empty assistant turn.
+        assert captured[2]["messages"][-1]["role"] == "user"
+        assert "Continue seamlessly" not in captured[2]["messages"][-1]["content"]
+        assert turn.reply == "Recovered concise answer."
+    finally:
+        await custom_http.aclose()
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_auto_continue_keeps_partial_reply_if_continuation_errors(
+    tmp_path: Path,
+) -> None:
+    call_count = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({"finding": "Done", "action": "answer"})
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 20},
+                },
+            )
+        if call_count == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "Partial answer before failure"},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 40},
+                },
+            )
+        return httpx.Response(500, json={"error": {"message": "upstream failure"}})
+
+    _, _, project_service, chat_service, http_client = _setup_scripted_services(
+        tmp_path, lambda _payload: "", []
+    )
+    custom_http = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://openrouter.ai/api/v1",
+    )
+    chat_service.openrouter._http_client = custom_http
+
+    try:
+        meta = project_service.create_project("ContinueErrorFallback")
+        project_service.write_file(meta.project_id, "main.tex", "Hello.\n")
+        chat = chat_service.create_chat(meta.project_id, title="ErrorFallback")
+        turn = await chat_service.run_agent_turn(
+            project_id=meta.project_id,
+            chat_id=chat.chat_id,
+            user_prompt="Explain.",
+            model="anthropic/claude-3.7-sonnet",
+            profile_id="writing",
+            active_file="main.tex",
+        )
+        assert "Partial answer before failure" in turn.reply
+        assert "output token limit" in turn.reply
     finally:
         await custom_http.aclose()
         await http_client.aclose()
