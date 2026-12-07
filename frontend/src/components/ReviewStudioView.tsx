@@ -45,21 +45,43 @@ export interface ReviewStudioViewProps {
 }
 
 function formatReportLabel(report: ReviewReportSummary): string {
+  let parsed: Date | null = null;
   const rawTs = (report.timestamp || "").trim();
   if (rawTs) {
-    const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(rawTs) ? rawTs : `${rawTs}Z`;
-    const parsed = new Date(normalized);
-    if (!Number.isNaN(parsed.getTime())) {
-      const localStr = parsed.toLocaleString(undefined, {
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-      });
-      return `${localStr} (${report.issue_count} issues, ${report.snapshot_sha.slice(0, 7)})`;
+    const cleaned = rawTs
+      .replace(/\s+UTC$/i, "Z")
+      .replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})/, "$1T$2");
+    const normalized = /[zZ]|[+-]\d{2}:?\d{2}$/.test(cleaned) ? cleaned : `${cleaned}Z`;
+    const candidate = new Date(normalized);
+    if (!Number.isNaN(candidate.getTime())) {
+      parsed = candidate;
     }
+  }
+  if (!parsed) {
+    const m = /^review-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(report.report_id);
+    if (m) {
+      parsed = new Date(
+        Date.UTC(
+          Number(m[1]),
+          Number(m[2]) - 1,
+          Number(m[3]),
+          Number(m[4]),
+          Number(m[5]),
+          Number(m[6])
+        )
+      );
+    }
+  }
+  if (parsed && !Number.isNaN(parsed.getTime())) {
+    const localStr = parsed.toLocaleString(undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    return `${localStr} (${report.issue_count} issues, ${report.snapshot_sha.slice(0, 7)})`;
   }
   return `${report.report_id} (${report.issue_count} issues, ${report.snapshot_sha.slice(0, 7)})`;
 }
@@ -589,16 +611,6 @@ export function ReviewStudioView({
                   <div className="lemma-suggested-fix-box">
                     <strong>Suggested Fix:</strong>
                     <div className="lemma-fix-text">{iss.suggested_fix}</div>
-                    {onProposeFix && (
-                      <button
-                        type="button"
-                        className="lemma-btn lemma-btn-small lemma-btn-primary"
-                        data-testid={`propose-fix-btn-${iss.issue_id}`}
-                        onClick={() => onProposeFix(iss)}
-                      >
-                        Propose Fix
-                      </button>
-                    )}
                   </div>
                 )}
               </div>
