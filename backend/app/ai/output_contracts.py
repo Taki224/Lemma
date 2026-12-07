@@ -63,22 +63,27 @@ COMPILE_FIX_CONTRACT = (
 )
 
 AGENT_STEP_CONTRACT: str = (
-    "- Reply with ONLY a single valid JSON object (no code fences, no markdown, no extra text).\n"
+    "- Reply with ONLY a single raw JSON object as plain text (no code fences, no markdown, "
+    "no extra text, and NO native function/tool calls or XML/DSML tags).\n"
     '- Include `"status"` (or `"finding"` on post-read steps): one short plain-English sentence '
     "(at most 160 characters) describing what you are about to check or actually found.\n"
     '- Include `"action"`: `"search"`, `"read"`, or `"answer"`.\n'
+    '- Example: `{"status": "Reading methodology section", "action": "read", "path": "thesis.tex", '
+    '"start_line": 150, "end_line": 220}` (return the raw JSON without backticks).\n'
     '- When `"action"` is `"search"`, include `"query"` (required search string) and optional '
     '`"path"` (file path filter to narrow the search). Prefer `"search"` over guessing line '
     "numbers when locating commands, paths, or occurrences; remember line 1 / preamble for "
     "`\\documentclass` and `\\usepackage`. Search returns short previews only: once it locates "
-    'relevant line ranges, call `"read"` on those ranges before choosing `"answer"`.\n'
+    'relevant line ranges, return a JSON decision with `"action": "read"` on those ranges before '
+    'choosing `"answer"`.\n'
     '- When `"action"` is `"read"`, include `"path"` (exact path from the available project or '
     'attached files), plus optional `"focus"` (keywords), optional `"start_line"` / `"end_line"` '
     '(1-based integers for seeking within text files), and optional `"pages"` (1-based page list '
     "for PDFs).\n"
     "- When only the project index is shown, the active file body is not in context yet: use "
-    '`"search"` and `"read"` to inspect the relevant spans and related project files (e.g. `.bib`, '
-    "`.cls`, included `.tex` files) instead of guessing or asking the user to paste files.\n"
+    '`"action": "search"` and `"action": "read"` to inspect the relevant spans and related project '
+    "files (e.g. `.bib`, `.cls`, included `.tex` files) instead of guessing or asking the user to "
+    "paste files.\n"
     '- Choose `"answer"` only once you have read the verbatim lines needed to answer or edit. '
     "Any edits happen in the final answer step using the verbatim excerpts you read here.\n"
     "- Never claim a file was updated, saved, or compiled.\n"

@@ -50,6 +50,7 @@ from app.ai.edit_anchoring import (
     resolve_unified_diff_pairs,
 )
 from app.ai.manuscript_context import (
+    GLOBAL_FILE_MAX_LINES,
     ManuscriptContext,
     SHORT_FILE_LINES,
     _HEADING_RE,
@@ -2244,6 +2245,7 @@ class ChatService:
             searches_used=searches_used,
             max_searches=MAX_EXTERNAL_SEARCHES,
         )
+        malformed_fc = False
         try:
             step_completion = await self.openrouter.complete(
                 model=model,
@@ -2259,10 +2261,47 @@ class ChatService:
                 raise
             logger.warning(
                 "Agent step completion terminated with MALFORMED_FUNCTION_CALL "
-                "(model=%s); falling back to answer.",
+                "(model=%s); retrying once if initial index step.",
                 model,
             )
+            malformed_fc = True
             step_content = ""
+
+        if (
+            prepared.context.mode == "index"
+            and (malformed_fc or not (step_content or "").strip())
+        ):
+            retry_msgs = [
+                *step_msgs[:-1],
+                {
+                    "role": "user",
+                    "content": (
+                        f"{step_msgs[-1]['content']}\n\n"
+                        "IMPORTANT: Reply ONLY with a single raw JSON object (no tool calls, "
+                        'no markdown fences, no prose), e.g. {"status": "Reading '
+                        f'{prepared.resolved_path}", "action": "read", "path": '
+                        f'"{prepared.resolved_path}", "start_line": 1, "end_line": 120}}.'
+                    ),
+                },
+            ]
+            try:
+                retry_completion = await self.openrouter.complete(
+                    model=model,
+                    messages=retry_msgs,
+                    vision_images=list(prepared.ref_context.images) or None,
+                    max_tokens=STEP_MAX_TOKENS * 2,
+                    session_id=_session_id(project_id, chat_id),
+                )
+                step_content = retry_completion.content
+            except OpenRouterFinishError as exc:
+                if (exc.native_finish_reason or "").upper() != "MALFORMED_FUNCTION_CALL":
+                    raise
+                logger.warning(
+                    "Agent step retry also terminated with MALFORMED_FUNCTION_CALL "
+                    "(model=%s); falling back to answer.",
+                    model,
+                )
+                step_content = ""
         decision = parse_agent_step_decision(
             step_content,
             is_initial=(working_notes is None),
@@ -2657,6 +2696,23 @@ class ChatService:
             )
 
         active_windows: list[tuple[int, int]] | None = read_windows_by_file.get(norm_active)
+        if (
+            prepared.context.mode == "index"
+            and norm_active
+            and norm_active not in full_read_files
+            and not active_windows
+            and wants_edit_contract(prepared.profile.id, prepared.profile.role)
+            and prepared.file_text
+            and len(prepared.file_text.splitlines()) <= GLOBAL_FILE_MAX_LINES
+        ):
+            markers = prepared.ref_context.quote_markers or prepared.context.quote_markers
+            safe_body = defuse_quote_markers(prepared.file_text, markers)
+            total_active_lines = len(prepared.file_text.splitlines())
+            working_notes.append(
+                f"Editable active file ({prepared.resolved_path}, lines 1-{total_active_lines}). "
+                f"Copy full verbatim lines from here when proposing edits:\n{safe_body}"
+            )
+            full_read_files.add(norm_active)
         if prepared.context.mode == "index" and (
             norm_active in full_read_files or not active_windows
         ):
