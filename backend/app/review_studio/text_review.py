@@ -127,7 +127,8 @@ def _strip_line_prefixes(anchor: str) -> str:
 _BIB_RESOURCE_RE = re.compile(
     r"\\(?:addbibresource|bibliography)\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}"
 )
-REVIEWER_TIMEOUT_SECONDS = 50.0
+REVIEWER_TIMEOUT_SECONDS = 55.0
+REVIEWER_EXTRA_BODY: dict[str, Any] = {"reasoning": {"effort": "low"}}
 
 
 def _resolve_manuscript_files(project_dir: Path, root_tex: str) -> list[Path]:
@@ -440,6 +441,7 @@ class TextReviewOrchestrator:
                         model=assignment.model,
                         messages=prompt_messages,
                         max_tokens=16384,
+                        extra_body=REVIEWER_EXTRA_BODY,
                         session_id=effective_session_id,
                     ),
                     timeout=REVIEWER_TIMEOUT_SECONDS,
