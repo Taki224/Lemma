@@ -126,6 +126,16 @@ from app.zotero.staging_repo import CandidateStagingRepository
 logger = logging.getLogger(__name__)
 
 CHAT_FINAL_MAX_TOKENS = 16384
+CHAT_FINAL_MAX_CONTINUATIONS = 2
+_CONTINUATION_PROMPT = (
+    "Your previous response was cut off at the output token limit. "
+    "Continue seamlessly from the exact point where you stopped, without "
+    "repeating any text you already wrote. If you were in the middle of "
+    "an edit block (such as a SEARCH/REPLACE block), finish it cleanly."
+)
+_CONTINUATION_EXTRA_BODY: dict[str, Any] = {"reasoning": {"effort": "low"}}
+_CONTINUATION_OVERLAP_MIN_CHARS = 8
+_CONTINUATION_OVERLAP_MAX_CHARS = 200
 _COMPILE_FIX_FALLBACK_RADIUS = 2
 _COMPILE_FIX_CONTEXT_RADIUS = 10
 _MAX_COMPILE_FIX_HUNKS = 2
@@ -158,6 +168,19 @@ def _match_eol(text: str, reference: str) -> str:
     if "\r\n" in reference:
         return "\r\n".join(normalized.split("\n"))
     return normalized
+
+
+def _join_continued_response(existing: str, continuation: str) -> str:
+    """Append a continuation chunk to existing output, trimming duplicated seam text."""
+    if not existing:
+        return continuation
+    if not continuation:
+        return existing
+    max_len = min(len(existing), len(continuation), _CONTINUATION_OVERLAP_MAX_CHARS)
+    for overlap in range(max_len, _CONTINUATION_OVERLAP_MIN_CHARS - 1, -1):
+        if existing.endswith(continuation[:overlap]):
+            return existing + continuation[overlap:]
+    return existing + continuation
 
 
 class InvalidChatProfileError(ValueError):
@@ -1804,6 +1827,7 @@ class ChatService:
         working_notes: list[str] | None = None,
         search_windows: list[tuple[int, int]] | None = None,
         extra_targets: dict[str, _EditTarget] | None = None,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     ) -> tuple[str, list[ProposedHunk]]:
         if self._apply_patch_active(model, prepared):
             try:
@@ -1834,22 +1858,129 @@ class ChatService:
         messages = self._build_final_chat_messages(
             prepared, user_prompt, working_notes=working_notes
         )
-        completion = await self.openrouter.complete(
+        response_text, finish_reason = await self._complete_with_continuation(
             model=model,
             messages=messages,
             vision_images=list(prepared.ref_context.images) or None,
-            max_tokens=CHAT_FINAL_MAX_TOKENS,
             session_id=session_id,
+            on_event=on_event,
         )
         return self._finalize_reply_and_hunks(
             project_id=project_id,
-            response_text=completion.content,
+            response_text=response_text,
             prepared=prepared,
             selection=selection,
             search_windows=search_windows,
-            finish_reason=completion.finish_reason,
+            finish_reason=finish_reason,
             extra_targets=extra_targets,
         )
+
+    async def _complete_with_continuation(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        vision_images: list[bytes] | None,
+        session_id: str,
+        on_event: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    ) -> tuple[str, str | None]:
+        """Run the final chat completion and auto-continue if truncated at the output limit."""
+        completion = await self.openrouter.complete(
+            model=model,
+            messages=messages,
+            vision_images=vision_images,
+            max_tokens=CHAT_FINAL_MAX_TOKENS,
+            session_id=session_id,
+        )
+        accumulated = completion.content
+        finish_reason = completion.finish_reason
+
+        if finish_reason != "length":
+            return accumulated, finish_reason
+
+        if not accumulated.strip():
+            logger.info(
+                "Final completion hit length limit with empty visible text for model=%s; "
+                "retrying with reduced reasoning effort",
+                model,
+            )
+            await self._emit_event(
+                on_event,
+                {
+                    "type": "status",
+                    "content": "Output limit reached during reasoning; retrying response",
+                    "pill_file": None,
+                },
+            )
+            try:
+                retry = await self.openrouter.complete(
+                    model=model,
+                    messages=messages,
+                    vision_images=vision_images,
+                    max_tokens=CHAT_FINAL_MAX_TOKENS,
+                    extra_body=_CONTINUATION_EXTRA_BODY,
+                    session_id=session_id,
+                )
+            except OpenRouterError as exc:
+                logger.warning(
+                    "Reduced-reasoning retry failed for model=%s; returning partial output: %s",
+                    model,
+                    exc,
+                )
+                return accumulated, finish_reason
+            accumulated = retry.content
+            finish_reason = retry.finish_reason
+            if finish_reason != "length" or not accumulated.strip():
+                return accumulated, finish_reason
+
+        for attempt in range(1, CHAT_FINAL_MAX_CONTINUATIONS + 1):
+            logger.info(
+                "Final completion hit length limit for model=%s; auto-continuing (%d/%d)",
+                model,
+                attempt,
+                CHAT_FINAL_MAX_CONTINUATIONS,
+            )
+            await self._emit_event(
+                on_event,
+                {
+                    "type": "status",
+                    "content": "Output limit reached; continuing response",
+                    "pill_file": None,
+                },
+            )
+            continuation_messages = [
+                *messages,
+                {"role": "assistant", "content": accumulated},
+                {"role": "user", "content": _CONTINUATION_PROMPT},
+            ]
+            try:
+                cont = await self.openrouter.complete(
+                    model=model,
+                    messages=continuation_messages,
+                    vision_images=None,
+                    max_tokens=CHAT_FINAL_MAX_TOKENS,
+                    extra_body=_CONTINUATION_EXTRA_BODY,
+                    session_id=session_id,
+                )
+            except OpenRouterError as exc:
+                logger.warning(
+                    "Auto-continuation %d/%d failed for model=%s; keeping partial output: %s",
+                    attempt,
+                    CHAT_FINAL_MAX_CONTINUATIONS,
+                    model,
+                    exc,
+                )
+                return accumulated, "length"
+
+            if not cont.content:
+                return accumulated, cont.finish_reason or "length"
+
+            accumulated = _join_continued_response(accumulated, cont.content)
+            finish_reason = cont.finish_reason
+            if finish_reason != "length":
+                return accumulated, finish_reason
+
+        return accumulated, finish_reason
 
     async def _reply_from_apply_patch(
         self,
@@ -2751,6 +2882,7 @@ class ChatService:
             working_notes=working_notes,
             search_windows=active_windows,
             extra_targets=extra_targets or None,
+            on_event=on_event,
         )
         integrity_dict = _apply_integrity_classification(
             prepared=prepared,
