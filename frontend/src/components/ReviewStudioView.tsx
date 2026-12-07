@@ -195,6 +195,9 @@ export function ReviewStudioView({
       if (!isMounted.current) return;
       setSelectedReportId(data.report_id);
       setIssues(data.issues || []);
+      if (Array.isArray(data.failed_reviewers) && data.failed_reviewers.length > 0) {
+        setErrorMessage(`Some reviewers failed: ${data.failed_reviewers.join(" • ")}`);
+      }
       // Refresh report list
       fetch(`/api/projects/${projectId}/reviews`)
         .then((r) => r.json())

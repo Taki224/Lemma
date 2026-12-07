@@ -68,6 +68,58 @@ def _number_lines(text: str) -> str:
     return "\n".join(f"{i}| {line}" for i, line in enumerate(text.splitlines(), start=1))
 
 
+def extract_json_issue_list(raw: str) -> list[dict[str, Any]]:
+    """Extract a list of issue dicts from raw model output.
+
+    Handles markdown code fences, prose before/after the JSON, and wrapper objects
+    such as {"issues": [...]} or {"findings": [...]}.
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Model returned an empty review response")
+    stripped = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    stripped = re.sub(r"\s*```$", "", stripped).strip()
+
+    def _unwrap(parsed: Any) -> list[dict[str, Any]] | None:
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+        if isinstance(parsed, dict):
+            for key in ("issues", "findings", "items", "results", "review_findings"):
+                val = parsed.get(key)
+                if isinstance(val, list):
+                    return [item for item in val if isinstance(item, dict)]
+        return None
+
+    for candidate in (stripped, text):
+        try:
+            unwrapped = _unwrap(json.loads(candidate))
+            if unwrapped is not None:
+                return unwrapped
+        except json.JSONDecodeError:
+            pass
+
+        decoder = json.JSONDecoder()
+        idx = 0
+        while idx < len(candidate):
+            next_arr = candidate.find("[", idx)
+            next_obj = candidate.find("{", idx)
+            positions = [p for p in (next_arr, next_obj) if p != -1]
+            if not positions:
+                break
+            pos = min(positions)
+            try:
+                parsed, _end = decoder.raw_decode(candidate, pos)
+            except json.JSONDecodeError:
+                idx = pos + 1
+                continue
+            unwrapped = _unwrap(parsed)
+            if unwrapped is not None:
+                return unwrapped
+            idx = pos + 1
+
+    raise ValueError("Model output did not produce a JSON array")
+
+
 def _strip_line_prefixes(anchor: str) -> str:
     return re.sub(r"(?m)^\s*\d+\|\s?", "", anchor)
 
@@ -345,14 +397,7 @@ class TextReviewOrchestrator:
                 session_id=effective_session_id,
             )
 
-            content = completion.content.strip()
-            if content.startswith("```"):
-                content = re.sub(r"^```(?:json)?\s*", "", content)
-                content = re.sub(r"\s*```$", "", content)
-
-            parsed = json.loads(content)
-            if not isinstance(parsed, list):
-                raise ValueError("Model output did not produce a JSON array")
+            parsed = extract_json_issue_list(completion.content)
 
             issues: list[ReviewIssue] = []
             for item in parsed:
