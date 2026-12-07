@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets as pysecrets
@@ -10,8 +11,17 @@ from app.ai.openrouter import OpenRouterClient
 from app.review_studio.text_review import ReviewIssue, Severity, extract_json_issue_list
 
 
+VISUAL_BATCH_TIMEOUT_SECONDS = 45.0
+
+
 def _open_pdf_doc(pdf_path: Path) -> Any:
-    """Open PDF document using pymupdf fitz."""
+    """Open PDF document using pymupdf (with fitz fallback)."""
+    try:
+        import pymupdf  # type: ignore[import-not-found]
+
+        return pymupdf.open(pdf_path)
+    except Exception:
+        pass
     try:
         import fitz  # type: ignore[import-not-found]
 
@@ -26,7 +36,7 @@ class VisualPageInspector:
     def render_pdf_pages_to_png(
         self,
         pdf_path: Path,
-        dpi: int = 150,
+        dpi: int = 110,
         max_pages: int = 40,
     ) -> list[tuple[int, bytes]]:
         """Rasterize compiled PDF pages in CPU memory to PNG bytes."""
@@ -63,19 +73,22 @@ class VisualPageInspector:
         vision_model: str,
         openrouter: OpenRouterClient,
         session_id: str | None = None,
-        pages_per_batch: int = 4,
+        pages_per_batch: int = 8,
     ) -> list[ReviewIssue]:
-        """Send rasterized PDF page PNGs in batches to vision model to detect layout defects."""
-        rendered_pages = self.render_pdf_pages_to_png(pdf_path)
+        """Send rasterized PDF page PNGs in parallel batches to vision model to detect layout defects."""
+        rendered_pages = await asyncio.to_thread(self.render_pdf_pages_to_png, pdf_path)
         if not rendered_pages:
             return []
 
         total_pages = len(rendered_pages)
         batch_size = max(1, pages_per_batch)
-        issues: list[ReviewIssue] = []
+        batches = [
+            rendered_pages[start_idx : start_idx + batch_size]
+            for start_idx in range(0, total_pages, batch_size)
+        ]
+        sem = asyncio.Semaphore(5)
 
-        for start_idx in range(0, total_pages, batch_size):
-            batch = rendered_pages[start_idx : start_idx + batch_size]
+        async def _inspect_batch(batch: list[tuple[int, bytes]]) -> list[ReviewIssue]:
             batch_first_page = batch[0][0]
             batch_last_page = batch[-1][0]
             png_images = [img for _, img in batch]
@@ -112,19 +125,26 @@ class VisualPageInspector:
                 }
             ]
 
-            completion = await openrouter.complete(
-                model=vision_model,
-                messages=prompt_messages,
-                vision_images=png_images,
-                max_tokens=4096,
-                session_id=session_id,
-            )
+            async with sem:
+                try:
+                    completion = await asyncio.wait_for(
+                        openrouter.complete(
+                            model=vision_model,
+                            messages=prompt_messages,
+                            vision_images=png_images,
+                            max_tokens=4096,
+                            session_id=session_id,
+                        ),
+                        timeout=VISUAL_BATCH_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Visual batch ({page_scope}) timed out after {int(VISUAL_BATCH_TIMEOUT_SECONDS)}s"
+                    ) from exc
 
-            try:
-                parsed = extract_json_issue_list(completion.content)
-            except ValueError:
-                continue
+            parsed = extract_json_issue_list(completion.content)
 
+            batch_issues: list[ReviewIssue] = []
             for item in parsed:
                 raw_severity = str(item.get("severity") or "minor").lower()
                 sev: Severity = (
@@ -138,29 +158,40 @@ class VisualPageInspector:
                 if isinstance(raw_page, (int, float)):
                     page_num = int(raw_page)
 
-                # Validate and clamp page_number between 1 and total_pages
                 if page_num < 1:
                     page_num = 1
                 elif page_num > total_pages:
                     page_num = total_pages
 
-                iss = ReviewIssue(
-                    issue_id=f"iss_{pysecrets.token_hex(6)}",
-                    reviewer_persona="visual_layout_inspector",
-                    model=vision_model,
-                    severity=sev,
-                    file_path="",
-                    line_number=None,
-                    page_number=page_num,
-                    quoted_anchor="",
-                    title=str(item.get("title") or "Visual Layout Defect").strip(),
-                    critique=str(item.get("critique") or "").strip(),
-                    suggested_fix=(
-                        str(item.get("suggested_fix")).strip()
-                        if item.get("suggested_fix")
-                        else None
-                    ),
+                batch_issues.append(
+                    ReviewIssue(
+                        issue_id=f"iss_{pysecrets.token_hex(6)}",
+                        reviewer_persona="visual_layout_inspector",
+                        model=vision_model,
+                        severity=sev,
+                        file_path="",
+                        line_number=None,
+                        page_number=page_num,
+                        quoted_anchor="",
+                        title=str(item.get("title") or "Visual Layout Defect").strip(),
+                        critique=str(item.get("critique") or "").strip(),
+                        suggested_fix=(
+                            str(item.get("suggested_fix")).strip()
+                            if item.get("suggested_fix")
+                            else None
+                        ),
+                    )
                 )
-                issues.append(iss)
+            return batch_issues
 
+        results = await asyncio.gather(*(_inspect_batch(b) for b in batches), return_exceptions=True)
+        issues: list[ReviewIssue] = []
+        errors: list[Exception] = []
+        for res in results:
+            if isinstance(res, Exception):
+                errors.append(res)
+            else:
+                issues.extend(res)
+        if errors and not issues and len(errors) == len(batches):
+            raise errors[0]
         return issues
