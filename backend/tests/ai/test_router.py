@@ -356,9 +356,11 @@ def test_smart_routing_model_chooses_the_profile(tmp_path: Path) -> None:
         first = json.loads(captured[0].content)
         assert first["model"] == "anthropic/claude-3.7-sonnet"
         assert first["max_tokens"] == 16
+        assert first["reasoning"] == {"enabled": False}
         assert "exactly one of" in first["messages"][0]["content"]
         second = json.loads(captured[1].content)
         assert second["model"] == "anthropic/claude-3.7-sonnet"
+        assert "reasoning" not in second
         assert "Draft the introduction." in json.dumps(second["messages"])
         assert "exactly one of" not in second["messages"][0]["content"]
 

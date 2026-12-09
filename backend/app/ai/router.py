@@ -21,6 +21,7 @@ from app.ai.manuscript_context import has_valid_selection
 from app.ai.run_manager import ChatRunManager, RunConflictError
 from app.projects.router import MAX_UPLOAD_BYTES
 from app.ai.profile_router import (
+    ROUTER_EXTRA_BODY,
     ROUTER_MAX_TOKENS,
     ensure_edit_capable_profile,
     is_auto_profile,
@@ -332,6 +333,7 @@ async def _profile_for_prompt(
                 model=model,
                 messages=router_messages(prompt, history=history),
                 max_tokens=ROUTER_MAX_TOKENS,
+                extra_body=ROUTER_EXTRA_BODY,
                 session_id=session_id,
             )
         except (PrivacyConsentRequiredError, SpendCapExceededError):

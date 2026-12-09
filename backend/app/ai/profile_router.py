@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import re
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 ChatProfileId = Literal[
     "writing",
@@ -304,6 +304,7 @@ ROUTER_PROMPT_CHAR_LIMIT = 4000
 ROUTER_HISTORY_MAX_MESSAGES = 4
 ROUTER_HISTORY_MESSAGE_CHARS = 400
 ROUTER_MAX_TOKENS = 16
+ROUTER_EXTRA_BODY: dict[str, Any] = {"reasoning": {"enabled": False}}
 
 _VALID_ROUTED_PROFILES: frozenset[str] = frozenset(
     {

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -28,6 +28,7 @@ CHAT_NAMING_INSTRUCTION = (
 CHAT_NAMING_PROMPT_CHAR_LIMIT = 2000
 CHAT_NAMING_MAX_TOKENS = 24
 CHAT_NAMING_TITLE_MAX_LEN = 80
+CHAT_NAMING_EXTRA_BODY: dict[str, Any] = {"reasoning": {"enabled": False}}
 
 
 def chat_naming_messages(prompt: str) -> list[dict[str, str]]:
@@ -68,6 +69,7 @@ async def generate_chat_title(
             model=model,
             messages=chat_naming_messages(prompt),
             max_tokens=CHAT_NAMING_MAX_TOKENS,
+            extra_body=CHAT_NAMING_EXTRA_BODY,
             session_id=session_id,
         )
     except (

@@ -109,6 +109,14 @@ async def test_send_message_names_chat_on_initial_prompt_only(tmp_path: Path) ->
     chats = chat_service.list_chats(project.project_id)
     assert chats[0].title == "Proofread Introduction Section"
     assert len(captured) == 2
+    naming_payloads = [
+        p for p in captured if "short, descriptive title" in (p.get("messages") or [{}])[0].get("content", "")
+    ]
+    assert len(naming_payloads) == 1
+    assert naming_payloads[0]["reasoning"] == {"enabled": False}
+    main_payloads = [p for p in captured if p not in naming_payloads]
+    assert len(main_payloads) == 1
+    assert "reasoning" not in main_payloads[0]
 
     # Second prompt in the same chat should not invoke the naming model again.
     await chat_service.send_message(
