@@ -204,6 +204,37 @@ def test_missing_branch_is_not_an_empty_repository() -> None:
     assert error.value.status_code == 404
 
 
+def test_fetch_commit_tree_returns_blob_shas_without_downloading_blobs_and_handles_missing_commit() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/commits/{COMMIT_A}":
+            return httpx.Response(200, json={"sha": COMMIT_A, "tree": {"sha": TREE_A}})
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/commits/{COMMIT_B}":
+            return httpx.Response(404, json={"message": "Not Found"})
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/trees/{TREE_A}":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": TREE_A,
+                    "truncated": False,
+                    "tree": [
+                        {"path": "paper/chapter.tex", "mode": "100644", "type": "blob", "sha": BLOB_CHAPTER, "size": 10},
+                        {"path": "README.md", "mode": "100644", "type": "blob", "sha": BLOB_README, "size": 4},
+                    ],
+                },
+            )
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/blobs/{BLOB_CHAPTER}":
+            return httpx.Response(200, content=CHAPTER)
+        return httpx.Response(500, json={"message": f"unexpected {request.method} {request.url}"})
+
+    client = GitHubClient("test-token-123", transport=httpx.MockTransport(handler))
+    tree = _run(client.fetch_commit_tree("acme", "manuscript", COMMIT_A, "paper"))
+    assert tree == {"chapter.tex": BLOB_CHAPTER}
+    assert _run(client.fetch_commit_tree("acme", "manuscript", COMMIT_B, "paper")) is None
+    blobs = _run(client.fetch_blobs("acme", "manuscript", {"chapter.tex": BLOB_CHAPTER}))
+    assert blobs == {"chapter.tex": CHAPTER}
+
+
 def _run(awaitable):
     import asyncio
 

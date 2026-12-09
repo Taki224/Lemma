@@ -26,14 +26,50 @@ def _services(tmp_path: Path) -> tuple[ProjectService, GithubLinkStore]:
 
 
 class FakeGitHub:
-    def __init__(self, snapshot: RemoteSnapshot) -> None:
+    def __init__(
+        self,
+        snapshot: RemoteSnapshot,
+        history: dict[str, RemoteSnapshot] | None = None,
+    ) -> None:
         self.snapshot = snapshot
+        self.history: dict[str, RemoteSnapshot] = dict(history or {})
+        if snapshot.commit_sha is not None:
+            self.history[snapshot.commit_sha] = snapshot
         self.commits: list[dict] = []
         self.fetch: tuple[str, str, str, str] | None = None
+
+    def set_snapshot(self, snapshot: RemoteSnapshot) -> None:
+        self.snapshot = snapshot
+        if snapshot.commit_sha is not None:
+            self.history[snapshot.commit_sha] = snapshot
 
     async def fetch_snapshot(self, owner: str, repo: str, branch: str, subpath: str) -> RemoteSnapshot:
         self.fetch = (owner, repo, branch, subpath)
         return self.snapshot
+
+    async def fetch_commit_tree(
+        self,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        subpath: str,
+    ) -> dict[str, str] | None:
+        snap = self.history.get(commit_sha)
+        if snap is None:
+            return None
+        return {path: item.blob_sha for path, item in snap.files.items()}
+
+    async def fetch_blobs(
+        self,
+        owner: str,
+        repo: str,
+        blob_shas: dict[str, str],
+    ) -> dict[str, bytes]:
+        by_sha: dict[str, bytes] = {}
+        for snap in self.history.values():
+            for item in snap.files.values():
+                by_sha[item.blob_sha] = item.content
+        return {path: by_sha[sha] for path, sha in blob_shas.items() if sha in by_sha}
 
     async def commit_folder(
         self,
@@ -272,11 +308,22 @@ def test_changing_the_linked_folder_clears_the_sync_cursor(tmp_path: Path) -> No
     assert moved.last_synced_sha is None
 
 
-def _snapshot(sha: str, files: dict[str, bytes]) -> RemoteSnapshot:
+def _snapshot(sha: str, files: dict[str, bytes], *, subpath: str = "paper") -> RemoteSnapshot:
+    import hashlib
+
+    prefix = f"{subpath}/" if subpath else ""
     return RemoteSnapshot(
         commit_sha=sha,
         tree_sha=TREE_A,
-        files={p: RemoteFile(f"paper/{p}", p.split("/")[-1], "e" * 40, c) for p, c in files.items()},
+        files={
+            p: RemoteFile(
+                f"{prefix}{p}",
+                p,
+                hashlib.sha1(f"blob {len(c)}\0".encode("ascii") + c).hexdigest(),
+                c,
+            )
+            for p, c in files.items()
+        },
     )
 
 
@@ -302,11 +349,141 @@ async def test_first_pull_keeps_local_only_files_and_asks_only_for_edited_ones(t
     assert not (project_dir / "references.bib").exists()  # unedited starter, not in the repo
     assert outcome.deleted == ("references.bib",)
 
-    # Later pulls mirror GitHub again: a local file missing there needs confirming.
-    sync.client = FakeGitHub(_snapshot(SHA_B, remote))
-    with pytest.raises(GithubSyncBlocked) as later:
+    # Later pulls use 3-way merge: a local-only file never on GitHub is preserved.
+    fake = FakeGitHub(_snapshot(SHA_B, remote), history={SHA_A: _snapshot(SHA_A, remote)})
+    sync.client = fake
+    later = await sync.pull(pid, confirm_overwrite=False)
+    assert later.unchanged is True
+    assert (project_dir / "notes.tex").read_text() == "local notes\n"
+    assert store.get(pid).last_synced_sha == SHA_B
+
+
+@pytest.mark.asyncio
+async def test_pull_and_push_succeed_when_remote_commit_touches_another_folder(tmp_path: Path) -> None:
+    projects, store = _services(tmp_path)
+    project = projects.create_project("Paper")
+    pid = project.project_id
+    store.upsert(pid, "acme", "manuscript", "main", "paper")
+    base_files = {"main.tex": b"\\documentclass{article}\n\\begin{document}v1\\end{document}\n"}
+    fake = FakeGitHub(_snapshot(SHA_A, base_files))
+    sync = GithubSync(projects, store, fake)
+
+    await sync.pull(pid, confirm_overwrite=False)
+    assert store.get(pid).last_synced_sha == SHA_A
+
+    # User creates a new file and edits main.tex in Lemma.
+    projects.write_file(pid, "main.tex", b"\\documentclass{article}\n\\begin{document}v2\\end{document}\n")
+    projects.write_file(pid, "local_only.tex", b"\\section{Local}\n")
+
+    # Meanwhile, another folder outside `paper/` was pushed to GitHub (HEAD moved to SHA_C,
+    # while the `paper/` folder files are identical to SHA_A).
+    sha_c = "9" * 40
+    fake.set_snapshot(_snapshot(sha_c, base_files))
+
+    # Direct push works without blocking because `paper/` did not change remotely.
+    pushed = await sync.push(pid, message="Push local edits", confirm_overwrite=False)
+    assert pushed.unchanged is False
+    assert pushed.added == ("local_only.tex",)
+    assert pushed.updated == ("main.tex",)
+    assert fake.commits[0]["base"].commit_sha == sha_c
+    assert store.get(pid).last_synced_sha == SHA_B
+
+
+@pytest.mark.asyncio
+async def test_three_way_sync_merges_non_conflicting_remote_folder_and_keeps_local_files(tmp_path: Path) -> None:
+    projects, store = _services(tmp_path)
+    project = projects.create_project("WholeRepo")
+    pid = project.project_id
+    store.upsert(pid, "acme", "manuscript", "main", "")
+    base_files = {
+        "main.tex": b"\\documentclass{article}\n\\begin{document}v1\\end{document}\n",
+        "old.tex": b"obsolete\n",
+    }
+    fake = FakeGitHub(_snapshot(SHA_A, base_files, subpath=""))
+    sync = GithubSync(projects, store, fake)
+
+    await sync.pull(pid, confirm_overwrite=False)
+
+    # Local edits: create new file + edit main.tex (never touched old.tex).
+    projects.write_file(pid, "main.tex", b"\\documentclass{article}\n\\begin{document}local edit\\end{document}\n")
+    projects.write_file(pid, "chapters/new.tex", b"\\section{New}\n")
+
+    # Remote commit adds another folder and deletes old.tex, leaving main.tex untouched.
+    sha_c = "8" * 40
+    remote_files = {
+        "main.tex": base_files["main.tex"],
+        "other/appendix.tex": b"\\section{Appendix}\n",
+    }
+    fake.set_snapshot(_snapshot(sha_c, remote_files, subpath=""))
+
+    # Direct push must still ask to pull first because remote changed syncable files.
+    with pytest.raises(GithubSyncBlocked) as moved:
+        await sync.push(pid, message="Push", confirm_overwrite=False)
+    assert moved.value.code == "remote_moved"
+
+    # Pull cleanly merges without confirmation and without deleting local files.
+    pulled = await sync.pull(pid, confirm_overwrite=False)
+    assert pulled.unchanged is False
+    assert pulled.added == ("other/appendix.tex",)
+    assert pulled.updated == ()
+    assert pulled.deleted == ("old.tex",)
+    project_dir = projects.get_project_dir(pid)
+    assert (project_dir / "other/appendix.tex").read_bytes() == b"\\section{Appendix}\n"
+    assert (project_dir / "chapters/new.tex").read_bytes() == b"\\section{New}\n"
+    assert (project_dir / "main.tex").read_bytes() == (
+        b"\\documentclass{article}\n\\begin{document}local edit\\end{document}\n"
+    )
+    assert not (project_dir / "old.tex").exists()
+    assert store.get(pid).last_synced_sha == sha_c
+
+    # Now push succeeds and preserves both the remote folder and local files.
+    pushed = await sync.push(pid, message="Sync local changes", confirm_overwrite=False)
+    assert pushed.added == ("chapters/new.tex",)
+    assert pushed.updated == ("main.tex",)
+    assert pushed.deleted == ()
+    assert "other/appendix.tex" in fake.commits[0]["files"]
+    assert "chapters/new.tex" in fake.commits[0]["files"]
+
+
+@pytest.mark.asyncio
+async def test_three_way_pull_only_flags_true_conflicts_and_preserves_other_local_files(tmp_path: Path) -> None:
+    projects, store = _services(tmp_path)
+    project = projects.create_project("Conflict")
+    pid = project.project_id
+    store.upsert(pid, "acme", "manuscript", "main", "paper")
+    base_files = {
+        "main.tex": b"v1\n",
+        "untouched.tex": b"old\n",
+    }
+    fake = FakeGitHub(_snapshot(SHA_A, base_files))
+    sync = GithubSync(projects, store, fake)
+    await sync.pull(pid, confirm_overwrite=False)
+
+    # Local edits main.tex and creates notes.tex.
+    projects.write_file(pid, "main.tex", b"local v2\n")
+    projects.write_file(pid, "notes.tex", b"keep me\n")
+
+    # Remote also edits main.tex differently AND updates untouched.tex.
+    sha_c = "7" * 40
+    remote_files = {
+        "main.tex": b"remote v2\n",
+        "untouched.tex": b"new from github\n",
+    }
+    fake.set_snapshot(_snapshot(sha_c, remote_files))
+
+    with pytest.raises(GithubSyncBlocked) as blocked:
         await sync.pull(pid, confirm_overwrite=False)
-    assert "notes.tex" in later.value.paths
+    assert blocked.value.code == "confirm_required"
+    assert blocked.value.paths == ["main.tex"]
+
+    # Confirming resolves the conflict on main.tex and still keeps notes.tex!
+    pulled = await sync.pull(pid, confirm_overwrite=True)
+    project_dir = projects.get_project_dir(pid)
+    assert (project_dir / "main.tex").read_bytes() == b"remote v2\n"
+    assert (project_dir / "untouched.tex").read_bytes() == b"new from github\n"
+    assert (project_dir / "notes.tex").read_bytes() == b"keep me\n"
+    assert pulled.deleted == ()
+    assert set(pulled.updated) == {"main.tex", "untouched.tex"}
 
 
 @pytest.mark.asyncio

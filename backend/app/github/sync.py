@@ -37,6 +37,21 @@ class SyncOutcome:
 class FolderClient(Protocol):
     async def fetch_snapshot(self, owner: str, repo: str, branch: str, subpath: str) -> RemoteSnapshot: ...
 
+    async def fetch_commit_tree(
+        self,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        subpath: str,
+    ) -> dict[str, str] | None: ...
+
+    async def fetch_blobs(
+        self,
+        owner: str,
+        repo: str,
+        blob_shas: dict[str, str],
+    ) -> dict[str, bytes]: ...
+
     async def commit_folder(
         self,
         owner: str,
@@ -89,6 +104,93 @@ def _pull_block(updated: tuple[str, ...], deleted: tuple[str, ...]) -> GithubSyn
     else:
         message = "Pull would replace local files with the GitHub copies."
     return GithubSyncBlocked("confirm_required", message, paths)
+
+
+def _pull_conflict_block(
+    conflict_write: tuple[str, ...],
+    conflict_delete: tuple[str, ...],
+) -> GithubSyncBlocked:
+    paths = sorted(set(conflict_write) | set(conflict_delete))
+    if conflict_write and conflict_delete:
+        message = (
+            "GitHub changed or removed files that you also edited locally. "
+            "Confirm to replace or remove those conflicting files (other local files will be kept)."
+        )
+    elif conflict_delete:
+        message = (
+            "GitHub removed files that you edited locally. "
+            "Confirm to remove those files (other local files will be kept)."
+        )
+    else:
+        message = (
+            "GitHub changed files that you also edited locally. "
+            "Confirm to replace those files with the GitHub copies (other local files will be kept)."
+        )
+    return GithubSyncBlocked("confirm_required", message, paths)
+
+
+def _three_way_pull_plan(
+    base_tree: dict[str, str],
+    base_contents: dict[str, bytes],
+    remote_tree: dict[str, str],
+    remote_files: dict[str, bytes],
+    local: dict[str, bytes],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Compute a 3-way pull plan from `(base, local, remote)`.
+
+    Files unchanged between `base` and `remote` are left untouched locally,
+    preserving local-only files, local edits, and local deletions. Only true
+    conflicts (both sides touched the same path differently) require confirmation.
+    """
+    added: list[str] = []
+    updated: list[str] = []
+    deleted: list[str] = []
+    conflict_write: list[str] = []
+    conflict_delete: list[str] = []
+
+    for path in sorted(set(base_tree) | set(remote_tree) | set(local)):
+        base_sha = base_tree.get(path)
+        remote_sha = remote_tree.get(path)
+        in_local = path in local
+
+        if base_sha == remote_sha:
+            continue
+
+        if base_sha is None and remote_sha is not None:
+            if not in_local:
+                added.append(path)
+            elif local[path] == remote_files[path]:
+                continue
+            else:
+                updated.append(path)
+                conflict_write.append(path)
+            continue
+
+        if base_sha is not None and remote_sha is None:
+            if not in_local:
+                continue
+            deleted.append(path)
+            if path not in base_contents or local[path] != base_contents[path]:
+                conflict_delete.append(path)
+            continue
+
+        if in_local and local[path] == remote_files[path]:
+            continue
+        if in_local:
+            updated.append(path)
+            if path not in base_contents or local[path] != base_contents[path]:
+                conflict_write.append(path)
+        else:
+            added.append(path)
+            conflict_write.append(path)
+
+    return (
+        tuple(added),
+        tuple(updated),
+        tuple(deleted),
+        tuple(conflict_write),
+        tuple(conflict_delete),
+    )
 
 
 def _file_diff(
@@ -183,24 +285,41 @@ class GithubSync:
         confirm_overwrite: bool,
         snapshot: SnapshotFn | None,
         first_pull: bool = False,
+        base_tree: dict[str, str] | None = None,
+        base_contents: dict[str, bytes] | None = None,
+        remote_tree: dict[str, str] | None = None,
     ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], str | None]:
         """Read, snapshot, and write while holding the project file lock.
 
-        Later pulls mirror the GitHub folder. The first pull after linking merges instead:
-        local-only files are kept (the next push adds them), and unedited starter files
-        are replaced or dropped without asking. Only edited files GitHub would overwrite need confirming.
+        When `base_tree` (the last synced commit) is available, pulls perform a 3-way merge:
+        local-only files, local edits, and local deletions untouched on GitHub are preserved,
+        non-conflicting GitHub changes apply cleanly, and only true conflicts require confirming.
+        The first pull after linking merges without a base: local-only files are kept and
+        unedited starter files are replaced or dropped without asking.
         """
         with self.project_service.file_lock(project_id):
             local = self._local_files(project_id)
-            added, updated, deleted = _file_diff(local, remote_files)
             if first_pull:
+                added, updated, deleted = _file_diff(local, remote_files)
                 untouched = {p for p, content in local.items() if _STARTER_FILES.get(p) == content}
                 deleted = tuple(p for p in deleted if p in untouched)
                 needs_confirm = tuple(p for p in updated if p not in untouched)
+                if needs_confirm and not confirm_overwrite:
+                    raise _pull_block(needs_confirm, ())
+            elif base_tree is not None and remote_tree is not None:
+                added, updated, deleted, conflict_write, conflict_delete = _three_way_pull_plan(
+                    base_tree,
+                    base_contents or {},
+                    remote_tree,
+                    remote_files,
+                    local,
+                )
+                if (conflict_write or conflict_delete) and not confirm_overwrite:
+                    raise _pull_conflict_block(conflict_write, conflict_delete)
             else:
-                needs_confirm = updated
-            if (needs_confirm or (deleted and not first_pull)) and not confirm_overwrite:
-                raise _pull_block(needs_confirm, () if first_pull else deleted)
+                added, updated, deleted = _file_diff(local, remote_files)
+                if (updated or deleted) and not confirm_overwrite:
+                    raise _pull_block(updated, deleted)
             if not added and not updated and not deleted:
                 return "unchanged", (), (), (), None
             if snapshot is not None:
@@ -248,6 +367,24 @@ class GithubSync:
         )
         if link.last_synced_sha is not None and remote.commit_sha == link.last_synced_sha and not confirm_overwrite:
             return SyncOutcome(remote.commit_sha, (), (), (), True)
+        base_tree: dict[str, str] | None = None
+        base_contents: dict[str, bytes] | None = None
+        remote_tree: dict[str, str] | None = None
+        if link.last_synced_sha is not None:
+            raw_base_tree = await self.client.fetch_commit_tree(
+                link.owner, link.repo, link.last_synced_sha, link.subpath
+            )
+            if raw_base_tree is not None:
+                base_tree = {p: sha for p, sha in raw_base_tree.items() if _syncable(p)}
+                remote_tree = {p: item.blob_sha for p, item in remote.files.items()}
+                changed_or_deleted = {
+                    p: sha for p, sha in base_tree.items() if remote_tree.get(p) != sha
+                }
+                base_contents = (
+                    await self.client.fetch_blobs(link.owner, link.repo, changed_or_deleted)
+                    if changed_or_deleted
+                    else {}
+                )
         remote_files = _contents(remote)
         project_dir = self.project_service.get_project_dir(project_id)
         place = _location(link)
@@ -262,6 +399,9 @@ class GithubSync:
                 confirm_overwrite,
                 snapshot,
                 link.last_synced_sha is None,
+                base_tree,
+                base_contents,
+                remote_tree,
             )
             if status == "unchanged":
                 self.store.mark_synced(project_id, remote.commit_sha)
@@ -282,11 +422,21 @@ class GithubSync:
             await self.client.fetch_snapshot(link.owner, link.repo, link.branch, link.subpath)
         )
         if link.last_synced_sha and remote.commit_sha != link.last_synced_sha:
-            raise GithubSyncBlocked(
-                "remote_moved",
-                "The GitHub branch moved since the last sync. Pull before pushing.",
-                [],
+            raw_base_tree = await self.client.fetch_commit_tree(
+                link.owner, link.repo, link.last_synced_sha, link.subpath
             )
+            base_tree = (
+                {p: sha for p, sha in raw_base_tree.items() if _syncable(p)}
+                if raw_base_tree is not None
+                else None
+            )
+            remote_tree = {p: item.blob_sha for p, item in remote.files.items()}
+            if base_tree is None or base_tree != remote_tree:
+                raise GithubSyncBlocked(
+                    "remote_moved",
+                    "The GitHub branch has new changes in this folder. Pull before pushing.",
+                    [],
+                )
         lock = compile_lock if compile_lock is not None else asyncio.Lock()
         async with lock:
             local = await asyncio.to_thread(self._locked_local_files, project_id)
