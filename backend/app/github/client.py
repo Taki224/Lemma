@@ -102,6 +102,95 @@ class GitHubClient:
             raise GithubApiError(response.status_code, "GitHub returned an unexpected response")
         return payload
 
+    async def _fetch_tree_entries(
+        self,
+        http: httpx.AsyncClient,
+        root: str,
+        commit_sha: str,
+        subpath: str,
+    ) -> tuple[str, dict[str, tuple[str, str, int | None]]]:
+        commit = await self._json(http, "GET", f"{root}/git/commits/{commit_sha}")
+        tree_sha = normalize_sha(str((commit.get("tree") or {}).get("sha") or ""))
+        if tree_sha is None:
+            raise GithubApiError(502, "GitHub returned an unexpected tree")
+        tree = await self._json(
+            http,
+            "GET",
+            f"{root}/git/trees/{tree_sha}",
+            params={"recursive": "1"},
+        )
+        if tree.get("truncated") is True:
+            raise GithubApiError(
+                413,
+                "That GitHub tree is too large to sync at once. Link a narrower folder.",
+            )
+        entries = tree.get("tree")
+        if not isinstance(entries, list):
+            raise GithubApiError(502, "GitHub returned an unexpected tree")
+        mapped: dict[str, tuple[str, str, int | None]] = {}
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "blob":
+                continue
+            if str(entry.get("mode") or "") == "120000":
+                continue
+            repo_path = str(entry.get("path") or "")
+            project_path = project_path_from_repo(subpath, repo_path)
+            if project_path is None:
+                continue
+            size = entry.get("size")
+            blob_sha = normalize_sha(str(entry.get("sha") or ""))
+            if blob_sha is None:
+                raise GithubApiError(502, f"GitHub returned an unexpected blob for {repo_path}")
+            mapped[project_path] = (repo_path, blob_sha, size if isinstance(size, int) else None)
+        return tree_sha, mapped
+
+    async def fetch_commit_tree(
+        self,
+        owner: str,
+        repo: str,
+        commit_sha: str,
+        subpath: str,
+    ) -> dict[str, str] | None:
+        """Return `{project_path: blob_sha}` for `subpath` at `commit_sha`, or None if the commit is gone."""
+        root = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        async with self._open() as http:
+            try:
+                _tree_sha, entries = await self._fetch_tree_entries(http, root, commit_sha, subpath)
+            except GithubApiError as exc:
+                if exc.status_code in {404, 422}:
+                    return None
+                raise
+            return {project_path: blob_sha for project_path, (_repo_path, blob_sha, _size) in entries.items()}
+
+    async def fetch_blobs(
+        self,
+        owner: str,
+        repo: str,
+        blob_shas: dict[str, str],
+    ) -> dict[str, bytes]:
+        """Download raw contents for `{project_path: blob_sha}`."""
+        if not blob_shas:
+            return {}
+        root = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+        contents: dict[str, bytes] = {}
+        total_bytes = 0
+        async with self._open() as http:
+            for project_path, blob_sha in blob_shas.items():
+                blob_response = await http.get(
+                    f"{root}/git/blobs/{blob_sha}",
+                    headers={"Accept": "application/vnd.github.raw"},
+                )
+                if blob_response.status_code >= 300:
+                    raise GithubApiError(blob_response.status_code, self._message(blob_response))
+                content = blob_response.content
+                if len(content) > MAX_FILE_BYTES:
+                    raise GithubApiError(413, f"{project_path} is larger than 20MB and was not synced.")
+                total_bytes += len(content)
+                if total_bytes > MAX_SNAPSHOT_BYTES:
+                    raise GithubApiError(413, "That GitHub folder is larger than 100MB and was not synced.")
+                contents[project_path] = content
+        return contents
+
     async def fetch_snapshot(self, owner: str, repo: str, branch: str, subpath: str) -> RemoteSnapshot:
         root = f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
         ref_path = "/".join(quote(part, safe="") for part in branch.split("/"))
@@ -121,41 +210,12 @@ class GitHubClient:
             commit_sha = normalize_sha(str((ref_payload.get("object") or {}).get("sha") or ""))
             if commit_sha is None:
                 raise GithubApiError(502, "GitHub returned an unexpected branch commit")
-            commit = await self._json(http, "GET", f"{root}/git/commits/{commit_sha}")
-            tree_sha = normalize_sha(str((commit.get("tree") or {}).get("sha") or ""))
-            if tree_sha is None:
-                raise GithubApiError(502, "GitHub returned an unexpected tree")
-            tree = await self._json(
-                http,
-                "GET",
-                f"{root}/git/trees/{tree_sha}",
-                params={"recursive": "1"},
-            )
-            if tree.get("truncated") is True:
-                raise GithubApiError(
-                    413,
-                    "That GitHub tree is too large to sync at once. Link a narrower folder.",
-                )
-            entries = tree.get("tree")
-            if not isinstance(entries, list):
-                raise GithubApiError(502, "GitHub returned an unexpected tree")
+            tree_sha, entries = await self._fetch_tree_entries(http, root, commit_sha, subpath)
             files: dict[str, RemoteFile] = {}
             total_bytes = 0
-            for entry in entries:
-                if not isinstance(entry, dict) or entry.get("type") != "blob":
-                    continue
-                if str(entry.get("mode") or "") == "120000":
-                    continue
-                repo_path = str(entry.get("path") or "")
-                project_path = project_path_from_repo(subpath, repo_path)
-                if project_path is None:
-                    continue
-                size = entry.get("size")
-                if isinstance(size, int) and size > MAX_FILE_BYTES:
+            for project_path, (repo_path, blob_sha, size) in entries.items():
+                if size is not None and size > MAX_FILE_BYTES:
                     raise GithubApiError(413, f"{repo_path} is larger than 20MB and was not synced.")
-                blob_sha = normalize_sha(str(entry.get("sha") or ""))
-                if blob_sha is None:
-                    raise GithubApiError(502, f"GitHub returned an unexpected blob for {repo_path}")
                 blob_response = await http.get(
                     f"{root}/git/blobs/{blob_sha}",
                     headers={"Accept": "application/vnd.github.raw"},

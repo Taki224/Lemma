@@ -15,11 +15,15 @@ from app.main import create_app
 
 COMMIT_A = "a" * 40
 COMMIT_C = "c" * 40
+COMMIT_D = "4" * 40
 TREE_A = "d" * 40
 TREE_B = "e" * 40
+TREE_C = "5" * 40
 BLOB_CHAPTER = "f" * 40
+BLOB_CHAPTER_V2 = "6" * 40
 BLOB_NEW = "1" * 40
 CHAPTER = b"\\section{From GitHub}\n"
+CHAPTER_V2 = b"\\section{Updated on GitHub}\n"
 _FORBIDDEN_GIT = {"push", "pull", "fetch", "remote", "clone", "ls-remote"}
 
 
@@ -46,7 +50,25 @@ def test_pull_and_push_use_the_github_api_and_leave_local_version_history_withou
             return httpx.Response(200, json={"object": {"sha": state["head"], "type": "commit"}})
         if request.method == "GET" and path.startswith("/repos/acme/manuscript/git/commits/"):
             sha = path.rsplit("/", 1)[-1]
-            return httpx.Response(200, json={"sha": sha, "tree": {"sha": TREE_A}})
+            tree_sha = TREE_C if sha == COMMIT_C else TREE_A
+            return httpx.Response(200, json={"sha": sha, "tree": {"sha": tree_sha}})
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/trees/{TREE_C}":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": TREE_C,
+                    "truncated": False,
+                    "tree": [
+                        {
+                            "path": "paper/chapter.tex",
+                            "mode": "100644",
+                            "type": "blob",
+                            "sha": BLOB_CHAPTER_V2,
+                            "size": len(CHAPTER_V2),
+                        },
+                    ],
+                },
+            )
         if request.method == "GET" and path == f"/repos/acme/manuscript/git/trees/{TREE_A}":
             return httpx.Response(
                 200,
@@ -73,6 +95,8 @@ def test_pull_and_push_use_the_github_api_and_leave_local_version_history_withou
             )
         if request.method == "GET" and path == f"/repos/acme/manuscript/git/blobs/{BLOB_CHAPTER}":
             return httpx.Response(200, content=CHAPTER)
+        if request.method == "GET" and path == f"/repos/acme/manuscript/git/blobs/{BLOB_CHAPTER_V2}":
+            return httpx.Response(200, content=CHAPTER_V2)
         if request.method == "POST" and path.endswith("/git/blobs"):
             return httpx.Response(201, json={"sha": BLOB_NEW})
         if request.method == "POST" and path.endswith("/git/trees"):
